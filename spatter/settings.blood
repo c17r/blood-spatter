@@ -32,6 +32,25 @@ pub struct Settings {
     /// `auto` (colored on a terminal), `text` or `json`.
     @config.Config(key: "log.format")
     pub log_format: str = "auto",
+    /// Signs tokens and cookies. A long random text that only the app knows.
+    @config.Config(key: "auth.secret")
+    pub auth_secret: std.Redacted<str> = std.Redacted.new<str>(""),
+    /// How long a token from [[Auth.token]] is accepted.
+    @config.Config(key: "auth.token_minutes")
+    pub token_minutes: u64 = 60,
+    /// How long a sign-in with [[Auth.sign_in]] lasts.
+    @config.Config(key: "auth.cookie_days")
+    pub cookie_days: u64 = 14,
+    /// Whether pages in `cors.origins` may send the sign-in cookie.
+    @config.Config(key: "cors.credentials")
+    pub cors_credentials: bool = false,
+    /// Requests per minute one caller may make to the whole app. `0` is no limit.
+    @config.Config(key: "limit.per_minute")
+    pub limit_per_minute: u64 = 0,
+    /// The header in which your proxy says where a request came from, such as `X-Forwarded-For`.
+    /// Only set this when all requests come through that proxy.
+    @config.Config(key: "limit.address_header")
+    pub address_header: str = "",
 }
 
 /// Name of the environment this app runs in: `SPATTER_ENV`, or `production` when it isn't set.
@@ -88,6 +107,22 @@ priv fn snapshot() -> config.Snapshot needs { std.sys.Env, std.sys.Fs } fails { 
         .with_snapshot(dotenv_layer(".env")?)
         .with_snapshot(config.Snapshot.from_pairs(vars, "environment"))
         .finish()?
+}
+
+/// The list at `key`: a TOML list, or a text with commas between the entries, which is how an
+/// environment variable gives one. The text wins, because it comes from the later source.
+priv fn list_setting(all: config.Snapshot, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if all.get_str(key) is .Some(found) {
+        let text = found.to_owned()
+        for part in text.split(",") {
+            let entry = part.trim().clone()
+            if entry != "" { out.push(entry) }
+        }
+        return out
+    }
+    while all.get_str("$key.${out.len()}") is .Some(entry) { out.push(entry.trim().clone()) }
+    out
 }
 
 /// Reads your own settings, declared as a struct with `@derive(config.Config)`, from the same

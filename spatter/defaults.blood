@@ -6,11 +6,11 @@ namespace spatter
 /// Request log, security headers, problem-details errors and `/health`.
 ///
 /// Goes last in `provide`, because the last layer listed sees the request first. To leave one out,
-/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestLog`.
+/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestLog, spatter.Base`.
 ///
-/// `std.Log.Null` is the silent log underneath, so tests need no host. `spatter.Host` puts a real
+/// `spatter.Base` has the silent log underneath, so tests need no host. `spatter.Host` puts a real
 /// one on top of it.
-pub bundle spatter.Defaults = { Health, ProblemErrors, SecurityHeaders, RequestLog, std.Log.Null }
+pub bundle spatter.Defaults = { Health, ProblemErrors, SecurityHeaders, RequestLog, spatter.Base }
 
 priv fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "?" }
 

@@ -36,13 +36,13 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457) |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
 
-To leave one out, list the ones you want instead of `spatter.Defaults`, followed by `std.Log.Null`:
+To leave one out, list the ones you want instead of `spatter.Defaults`, followed by `spatter.Base`:
 
 ```blood
-provide { spatter.Host, Todos.Memory, Todos.App, spatter.Health, spatter.RequestLog, std.Log.Null } { .. }
+provide { spatter.Host, Todos.Memory, Todos.App, spatter.Health, spatter.RequestLog, spatter.Base } { .. }
 ```
 
-`std.Log.Null` is the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
+`spatter.Base` is what spatter's own layers stand on, and holds the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
 
 Requests that aren't valid HTTP, or whose body is too large, are refused before any layer sees them. They aren't logged and get a plain-text error.
 
@@ -86,6 +86,103 @@ Limits:
 - Only JSON bodies are explained this way. For forms, and for path and query parameters, Blood stops at the first invalid one.
 - In a type that contains itself, the inner ones are reported as a whole.
 
+## Sign-in and permissions
+
+> [!WARNING]
+> Sign-in uses Blood's own cryptography, which is unaudited. Blood says not to use it in production.
+
+Endpoints are open unless you mark them:
+
+```blood
+@http.get(path: "/me")
+@spatter.auth                       // anyone who signed in
+fn me() -> str
+
+@http.delete(path: "/todos/{id}")
+@spatter.auth(role: "admin")        // only with this role
+fn remove(id: u64) -> () fails { std.NotFound }
+
+@http.put(path: "/todos/{id}")
+@spatter.auth(policy: can_edit)     // only if your function says so
+fn edit(id: u64) -> ()
+```
+
+```blood
+pub fn can_edit() -> bool needs { spatter.User } { spatter.User.has_role("editor") || spatter.User.has_role("admin") }
+```
+
+- `@spatter.auth` on the service covers all its endpoints, except those with `public: true` in their route. An endpoint's own `@spatter.auth` then comes on top.
+- Strangers get `401`, and people who may not get `403`, before anything else of the request is read.
+- A policy can use `spatter.User` and the service it protects.
+- In a handler, `spatter.User` says who is calling: `signed_in()`, `name()` and `has_role(..)`.
+
+Checking passwords is up to your app. Once you have, sign the caller in:
+
+```blood
+spatter.Auth.sign_in("ada", ["admin"])            // a cookie, for browsers
+let token = spatter.Auth.token("ada", ["admin"])  // for API clients, which send `Authorization: Bearer <token>`
+```
+
+`spatter.Auth.sign_out()` removes the cookie. The layer that calls these needs `spatter.Auth.Cookies` or `spatter.Auth.Tokens`.
+
+Then say in `main` what the app accepts: `spatter.Auth.Cookie`, `spatter.Auth.Jwt` or `spatter.Auth.JwtAndCookie`. Without one, an app with `@spatter.auth` doesn't compile.
+
+```blood
+provide { spatter.Host, Todos.Memory, Todos.App, spatter.Auth.Cookie, spatter.Defaults } { .. }
+```
+
+Set `auth.secret` to at least 32 random characters, for example from `openssl rand -hex 32`. Keep it out of your repository. The app doesn't start without it.
+
+In tests, `spatter.Auth.Test` needs no secret:
+
+```blood
+provide { Todos.Memory, Todos.App, spatter.Auth.Test, spatter.Defaults } {
+    spatter.Auth.sign_in("ada", ["member"])
+    assert http.call(.Delete, "/todos/1").status == 403
+}
+```
+
+Good to know:
+
+- A sign-in is valid until it expires. Taking away a role, or signing out, doesn't end cookies and tokens that were copied elsewhere. Changing `auth.secret` ends all of them.
+- Cookies are only sent over HTTPS, except when `SPATTER_ENV` is `development`. Other sites can't send them along with a form or a script, but they can with a link, so a `GET` should never change anything.
+- Always use `spatter.Api` with `@spatter.auth`. On a service that derives Blood's plain `http.Api`, it **compiles and protects nothing**.
+
+## Rate limits
+
+```blood
+@http.post(path: "/login")
+@http.body(login)
+@spatter.limit(per_minute: 5)
+fn login(login: Login) -> str
+```
+
+Add `spatter.RateLimit` before the sign-in layer in `provide`. A caller who asks more often gets `429` with `Retry-After`. `limit.per_minute` sets a limit for the app as a whole, which applies as well.
+
+A limit counts per signed-in caller, and otherwise per address. Blood doesn't tell an app where a request came from, so the address has to come from your proxy: name the header it uses in `limit.address_header`. **Without that, all strangers share one limit**, and one of them can use up your login. Only set it when every request comes through that proxy, because anyone else can make the header up.
+
+A caller may use the whole minute's worth at once. Counts are kept in memory, so they start again with the app.
+
+## Calls from other sites (CORS)
+
+Browsers don't let a page on another site read your API's answers. To allow it, add `spatter.Cors` after the sign-in layer and list the sites:
+
+```toml
+[cors]
+origins = ["https://app.example.com"]
+```
+
+As an environment variable, put commas between them: `CORS__ORIGINS=https://a.example,https://b.example`. `cors.credentials = true` lets those pages use the sign-in cookie, which browsers only send between addresses of the same site, such as `app.example.com` and `api.example.com`. From elsewhere, use tokens.
+
+With everything in place, the order is:
+
+```blood
+provide {
+    spatter.Host, Todos.Memory, Todos.App,
+    spatter.RateLimit, spatter.Auth.Cookie, spatter.Cors, spatter.Defaults
+} { .. }
+```
+
 ## Your own middleware
 
 Middleware is a layer that wraps `http.App`. The trailing `..` passes everything else through.
@@ -116,6 +213,13 @@ Sources, where later ones win and every file is optional:
 | `server.address` | `127.0.0.1` | Use `0.0.0.0` in a container |
 | `server.max_body` | `1048576` | Bytes |
 | `server.shutdown_ms` | `5000` | How long open requests may take to finish |
+| `auth.secret` | | Signs cookies and tokens. Needed for sign-in |
+| `auth.cookie_days` | `14` | How long a sign-in with a cookie lasts |
+| `auth.token_minutes` | `60` | How long a token is accepted |
+| `limit.per_minute` | `0` | Requests per caller to the whole app. `0` is no limit |
+| `limit.address_header` | | Header your proxy puts the caller's address in |
+| `cors.origins` | | Sites whose pages may call the app |
+| `cors.credentials` | `false` | Whether those pages may use the sign-in cookie |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 
@@ -138,4 +242,5 @@ let shop = spatter.load<Shop>()?
 ## Running in production
 
 - Put a proxy such as Caddy or nginx in front for HTTPS.
+- Requests are handled one at a time, so one slow handler holds up everyone. Keep them short.
 - Run it under something that restarts it. A bug such as an out-of-range index ends the whole process.

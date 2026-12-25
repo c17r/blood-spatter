@@ -5,7 +5,7 @@ namespace spatter
 
 /// Everything an app needs from the machine it runs on: `std.sys.Host` and a log on stderr.
 /// Tests leave it out, so they touch neither. The log needs one to wrap: `spatter.Defaults` brings
-/// it, and an app without those lists `std.Log.Null`.
+/// it, and an app without those lists `spatter.Base`.
 pub bundle spatter.Host = { std.sys.Host, Console }
 
 /// How [[Console]] writes. [[run]] sets this from [[Settings]] when the app starts.

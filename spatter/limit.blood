@@ -1,0 +1,96 @@
+/// Limits on how often one caller may ask.
+///
+/// Covers [[limit]], [[spatter.RateLimit]].
+namespace spatter
+
+/// Limits how often one caller may use an endpoint: `@spatter.limit(per_minute: 5)`. More gets
+/// `429` with `Retry-After`. Needs [[spatter.RateLimit]] in `provide`.
+pub trait limit {}
+
+/// Enforces [[limit]], and `limit.per_minute` for the app as a whole when it is set.
+///
+/// Counts per signed-in caller, and otherwise per address. Goes before the sign-in layer in
+/// `provide`, so that it knows who is calling.
+pub bundle spatter.RateLimit = { Limits.Memory, LimitAll }
+
+/// Most callers remembered per limit. Beyond that new ones wait until others are forgotten.
+priv const MAX_CALLERS: u64 = 100000
+
+/// Counts requests.
+pub service Limits {
+    /// Counts a request to `endpoint` by whoever sent `req`. Answers `0`, or how many
+    /// seconds to wait when `per_minute` is used up.
+    fn take(endpoint: str, per_minute: u64, req: http.Request) -> u64
+}
+
+priv struct Bucket { priv per_minute: u64, priv callers: ratelimit.KeyedLimiter<str> }
+
+priv fn new_bucket(per_minute: u64) -> Option<Bucket> {
+    let config = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(per_minute), burst: per_minute, max_keys: MAX_CALLERS }
+    try { .Some(Bucket { per_minute, callers: ratelimit.KeyedLimiter.new<str>(config)? }) } catch { _ => .None }
+}
+
+/// Seconds to wait before `key` may ask again, or `0` when this request fits.
+priv fn wait_for(mut b: Bucket, key: str, now: u64) -> u64 {
+    match b.callers.check(key, now) catch { _ => return 60 } {
+        .Allowed => 0,
+        .Denied { retry_after_ns } => retry_after_ns / 1000000000 + 1,
+        .ExceedsBurst => 60,
+    }
+}
+
+/// Keeps the counts in this process, so they start again when it does.
+pub layer Limits.Memory: Limits needs { AppState } {
+    let buckets: std.sync.Shared<std.sync.Mutex<Vec<Bucket>>> = std.sync.Shared.new_mutex<Vec<Bucket>>([])
+
+    fn take(endpoint: str, per_minute: u64, req: http.Request) -> u64 {
+        let who = match AppState.caller() {
+            .Some(c) => "name ${c.name}",
+            .None => "address ${address_of_caller(req, AppState.options().address_header)}",
+        }
+        // Hashed, so that nobody can pick names that slow the table down.
+        let key = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$endpoint\n$who")))
+        let now = std.perf.now_ns()
+        std.sync.Shared.with_mutex(buckets, { mut all =>
+            for i in 0..all.len() {
+                if all[i].per_minute == per_minute { return wait_for(mut all[i], key, now) }
+            }
+            let .Some(made) = new_bucket(per_minute) else { return 60 }
+            let wait = wait_for(mut made, key, now)
+            all.push(made)
+            wait
+        })
+    }
+}
+
+/// The address the proxy says `req` came from. A client can send the header too, and proxies add
+/// to the end of it, so only the last entry is the proxy's own. One IPv6 customer usually has a
+/// whole /64, so those count as one.
+priv fn address_of_caller(req: http.Request, header: str) -> str {
+    if header == "" { return "" }
+    let entries = (req.header(header) ?? "").split(",")
+    let last = entries[entries.len() - 1].trim()
+    match http.parse_ip(last) {
+        // An IPv4 address written as IPv6 has nothing in its first half.
+        .Some(.V6 { hi, lo }) => if hi == 0 { "v6 0 $lo" } else { "v6 $hi" },
+        .Some(.V4(addr)) => "v4 $addr",
+        .None => "",
+    }
+}
+
+/// The answer to a caller who used up `per_minute` requests to `endpoint`, or `None` to go ahead.
+pub fn spatter.internal.over_limit(req: http.Request, endpoint: str, per_minute: u64) -> Option<http.Response> needs { Limits } {
+    let wait = Limits.take(endpoint, per_minute, req)
+    if wait == 0 { return .None }
+    .Some(http.Response.status_problem(429).with_header("Retry-After", "$wait"))
+}
+
+/// Applies `limit.per_minute` to every request.
+pub layer LimitAll: http.App needs { http.App, Limits, AppState } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let per_minute = AppState.options().limit_per_minute
+        if per_minute > 0 { if spatter.internal.over_limit(req, "", per_minute) is .Some(no) { return no } }
+        http.App.handle(mut req)
+    }
+    ..
+}

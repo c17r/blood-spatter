@@ -9,8 +9,9 @@ namespace spatter
 /// Operations are described with blood's own `@http.get`, `@http.body` and the rest, and
 /// `@http.api(prefix: "/api")` on the service puts a path in front of all of them. The code
 /// comes from `http.Api`. `outputs` and `uses` therefore repeat what `http.Api` declares in the
-/// release spatter targets, and have to be updated with it. What spatter adds is
-/// the explanation of a refused JSON body (see `validation.blood`).
+/// release spatter targets, and have to be updated with it. What spatter adds
+/// are the explanation of a refused JSON body (`validation.blood`), and the checks that
+/// `@spatter.auth` and `@spatter.limit` ask for (`guard_derive.blood`).
 @deriver(
     spatter.derive_api,
     attr_owner: spatter.validation,
@@ -148,6 +149,13 @@ namespace spatter
         http.internal.client_recv_with_text,
         http.internal.client_recv_with_bytes,
         http.internal.client_recv_with_json,
+        spatter.User,
+        spatter.Limits,
+        spatter.auth,
+        spatter.limit,
+        spatter.internal.forbidden,
+        spatter.internal.over_limit,
+        spatter.internal.unauthorized,
         std.Option,
         std.json.Cursor,
         spatter.Invalid,

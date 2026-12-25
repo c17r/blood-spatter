@@ -1,0 +1,62 @@
+/// What spatter's layers share while an app runs.
+///
+/// Covers [[spatter.Base]], [[AppState]], [[AppOptions]], [[Caller]].
+namespace spatter
+
+/// What spatter's own layers stand on: a silent log, and [[AppState]]. Part of [[spatter.Defaults]].
+/// An app that lists layers of its choice instead of those lists this one last.
+pub bundle spatter.Base = { AppState.Memory, std.Log.Null }
+
+/// Someone who signed in.
+@derive(std.Json, Eq, Show)
+pub struct Caller { pub name: str, pub roles: Vec<str> }
+
+/// The settings layers need. [[run]] fills them in.
+pub struct AppOptions {
+    pub secret: str = "",
+    pub token_seconds: u64 = 3600,
+    pub cookie_seconds: u64 = 1209600,
+    pub secure_cookies: bool = true,
+    pub limit_per_minute: u64 = 0,
+    pub address_header: str = "",
+    pub cors_origins: Vec<str> = [],
+    pub cors_credentials: bool = false,
+}
+
+/// Who sent the request being handled, and the settings. One request is handled at a time, and
+/// whoever sets the caller puts back the one before.
+pub shareable service AppState default AppState.Memory {
+    fn caller() -> Option<Caller>
+    fn set_caller(caller: Option<Caller>) -> ()
+    /// The `Set-Cookie` value for the response being made, or `""`.
+    fn set_cookie(value: str) -> ()
+    fn take_cookie() -> str
+    fn options() -> AppOptions
+    fn configure(options: AppOptions) -> ()
+    /// Says that the app signs people in, so that [[run]] insists on a secret.
+    fn use_secret() -> ()
+    fn uses_secret() -> bool
+}
+
+priv struct AppStateData { priv caller: Option<Caller>, priv cookie: str, priv options: AppOptions, priv uses_secret: bool }
+
+pub layer AppState.Memory: AppState {
+    let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
+        AppStateData { caller: .None, cookie: "", options: AppOptions {}, uses_secret: false }
+    )
+
+    fn caller() -> Option<Caller> { std.sync.Shared.with_mutex(state, { s => s.caller.clone() }) }
+    fn set_caller(caller: Option<Caller>) -> () { std.sync.Shared.with_mutex(state, { mut s => s.caller = caller.clone() }) }
+    fn set_cookie(value: str) -> () { std.sync.Shared.with_mutex(state, { mut s => s.cookie = value.clone() }) }
+    fn take_cookie() -> str {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let value = s.cookie.clone()
+            s.cookie = ""
+            value
+        })
+    }
+    fn options() -> AppOptions { std.sync.Shared.with_mutex(state, { s => s.options.clone() }) }
+    fn configure(options: AppOptions) -> () { std.sync.Shared.with_mutex(state, { mut s => s.options = options.clone() }) }
+    fn use_secret() -> () { std.sync.Shared.with_mutex(state, { mut s => s.uses_secret = true }) }
+    fn uses_secret() -> bool { std.sync.Shared.with_mutex(state, { s => s.uses_secret }) }
+}

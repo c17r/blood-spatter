@@ -1,0 +1,193 @@
+/// Compile-time half of [[auth]] and [[limit]]: the checks [[spatter.Api]] puts in front of the
+/// endpoints that ask for them.
+///
+/// They go into `{T}.handle`, which every route of the service passes, also when another service
+/// mounts it. They run before anything of the request is read, so a stranger learns nothing about
+/// what an endpoint expects. `{T}.handle` and `{T}.App` then need [[User]] and [[Limits]], so an
+/// app that provides neither doesn't compile.
+namespace spatter
+
+/// What one `@spatter.auth(..)` asks for.
+priv struct Demand { priv role: str, priv policy: Option<std.meta.Def> }
+
+/// What stands in front of one operation.
+priv struct Guard { priv op: str, priv demands: Vec<Demand>, priv per_minute: u64 }
+
+priv fn refuse_op(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
+
+/// The [[auth]] attributes in `attrs`.
+priv fn demands_of(attrs: Vec<std.meta.Attr>, auth: std.meta.Def, op: str) -> Vec<Demand> fails { std.meta.Refused } {
+    let out: Vec<Demand> = []
+    for a in attrs {
+        if a.by.id != auth.id { continue }
+        let demand = Demand { role: "", policy: .None }
+        for arg in a.args {
+            match arg.key {
+                "role" => {
+                    let .Str { value } = arg.value else { fail refuse_op(op, "`role` of `@spatter.auth` is a text: `role: \"admin\"`") }
+                    if value.trim() == "" { fail refuse_op(op, "`role` of `@spatter.auth` is empty") }
+                    demand.role = value.clone()
+                },
+                "policy" => {
+                    let .Fn { def } = arg.value else { fail refuse_op(op, "`policy` of `@spatter.auth` is a function: `policy: can_edit`") }
+                    demand.policy = .Some(def)
+                },
+                other => fail refuse_op(op, "`@spatter.auth` has no `$other`: it takes `role` and `policy`"),
+            }
+        }
+        out.push(demand)
+    }
+    out
+}
+
+priv fn limit_of(attrs: Vec<std.meta.Attr>, limit: std.meta.Def, op: str) -> u64 fails { std.meta.Refused } {
+    let per_minute: u64 = 0
+    for a in attrs {
+        if a.by.id != limit.id { continue }
+        for arg in a.args {
+            let .Int { value } = arg.value else { fail refuse_op(op, "write `@spatter.limit(per_minute: 5)`") }
+            if arg.key != "per_minute" { fail refuse_op(op, "`@spatter.limit` has no `${arg.key}`: it takes `per_minute`") }
+            if value < 1 { fail refuse_op(op, "`per_minute` of `@spatter.limit` must be at least 1") }
+            per_minute = value.to_u64()
+        }
+        if per_minute == 0 { fail refuse_op(op, "write `@spatter.limit(per_minute: 5)`") }
+    }
+    per_minute
+}
+
+priv fn is_public(attrs: Vec<std.meta.Attr>) -> bool {
+    attrs.any({ a => a.args.any({ arg => arg.key == "public" && arg.value is .Bool { value: true } }) })
+}
+
+/// What each operation asks for, the service's own demands first.
+priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def) -> Vec<Guard> fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return [] }
+    if limit_of(attrs, limit, "")? > 0 {
+        fail std.meta.Refused { field: "", reason: "`@spatter.limit` goes on an endpoint. For the whole app, set `limit.per_minute`" }
+    }
+    let out: Vec<Guard> = []
+    for op in ops {
+        let name = op.sig.name
+        let own = demands_of(op.attrs, auth, name)?
+        let open = is_public(op.attrs)
+        if open && !own.is_empty() { fail refuse_op(name, "an endpoint can't have both `public: true` and `@spatter.auth`") }
+        let demands: Vec<Demand> = if open { [] } else { demands_of(attrs, auth, "")? }
+        for d in move own { demands.push(d) }
+        let per_minute = limit_of(op.attrs, limit, name)?
+        if !demands.is_empty() || per_minute > 0 { out.push(Guard { op: name.clone(), demands, per_minute }) }
+    }
+    out
+}
+
+/// `match check { .Some(no) => no, .None => go }`
+priv fn unless_refused(mut b: std.meta.Builder, option: std.meta.Def, check: std.meta.Expr, go: std.meta.Expr) -> std.meta.Expr {
+    let name = "no_${b.exprs.len()}"
+    let bound = bind(mut b, name)
+    let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+        ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: bound }],
+    })
+    let none = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: option, variant: "None", fields: [] })
+    let no = std.meta.local(mut b, name)
+    let answer = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: no })
+    let refused = std.meta.arm(mut b, some, answer)
+    let allowed = std.meta.arm(mut b, none, go)
+    std.meta.push_expr(mut b, std.meta.ExprNode.Match { scrutinee: check, arms: [refused, allowed] })
+}
+
+/// The expressions of `{T}.handle` that answer one route each: the arms of its `match` and the
+/// branches of its `if`s, by id.
+priv fn route_roots(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>) -> Vec<u64> fails { std.meta.Refused } {
+    let match_offset = std.meta.declared_use(s, "http.internal.match_offset")?
+    let in_range = std.meta.declared_use(s, "http.internal.in_range")?
+    let out: Vec<u64> = []
+    for e in exprs {
+        match e {
+            .Match { scrutinee, arms } => if exprs[scrutinee.id] is .Call { callee, .. } && callee.id == match_offset.id {
+                for i in 0..arms.len() - 1 { out.push(arms[i].body.id) }
+            },
+            .If { cond, then_branch, .. } => if exprs[cond.id] is .Call { callee, .. } && callee.id == in_range.id {
+                out.push(then_branch.id)
+            },
+            _ => {},
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Puts the checks into the API in `plan`. Leaves an API without any as it is.
+priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let guards = guards_of(s, std.meta.declared_use(s, "spatter.auth")?, std.meta.declared_use(s, "spatter.limit")?)?
+    if guards.is_empty() { return plan.clone() }
+
+    let option = std.meta.declared_use(s, "std.Option")?
+    let unauthorized = std.meta.declared_use(s, "spatter.internal.unauthorized")?
+    let forbidden = std.meta.declared_use(s, "spatter.internal.forbidden")?
+    let over_limit = std.meta.declared_use(s, "spatter.internal.over_limit")?
+    let service = std.meta.def_info(s, s.target).path
+    let roots = route_roots(s, exprs)?
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let asks_user = false
+    let asks_limits = false
+    let guarded: Vec<u64> = []
+
+    for g in guards {
+        // The generated code is written route by route, so a route's expression is the first one
+        // that is complete after the call of its operation.
+        let calls = [i for i in 0..exprs.len() if exprs[i] is .Call { callee, has_member: true, member, .. } && callee.id == s.target.id && member == g.op]
+        let root: Option<u64> = if calls.len() == 1 { roots.find({ r => r >= calls[0] }) } else { .None }
+        let .Some(at) = root else { fail refuse_op(g.op, "spatter can't find the route of this endpoint, so it can't protect it") }
+        if guarded.contains(at) { fail refuse_op(g.op, "spatter can't tell this endpoint's route from another's, so it can't protect it") }
+        guarded.push(at)
+
+        // The checks take the place of the route, which moves inside them. Built from the inside
+        // out: the limit is checked first, then demands in the order they were written.
+        let go = std.meta.push_expr(mut b, exprs[at].clone())
+        let i = g.demands.len()
+        while i > 0 {
+            i -= 1
+            asks_user = true
+            if g.demands[i].policy is .Some(policy) {
+                let allowed = call(mut b, policy, [], [])
+                let check = call(mut b, forbidden, [], [allowed])
+                go = unless_refused(mut b, option, check, go)
+            }
+            let role = std.meta.str_lit(mut b, g.demands[i].role)
+            let check = call(mut b, unauthorized, [], [role])
+            go = unless_refused(mut b, option, check, go)
+        }
+        if g.per_minute > 0 {
+            asks_limits = true
+            let r = std.meta.param(mut b, 0u32)
+            let req = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: "req", base: r })
+            let endpoint = std.meta.str_lit(mut b, "$service.${g.op}")
+            let per_minute = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: g.per_minute })
+            let check = call(mut b, over_limit, [], [req, endpoint, per_minute])
+            go = unless_refused(mut b, option, check, go)
+        }
+        b.exprs[at] = b.exprs[go.id].clone()
+    }
+
+    let more: Vec<std.meta.Ty> = []
+    if asks_user { more.push(named(mut b, std.meta.declared_use(s, "spatter.User")?, [])) }
+    if asks_limits { more.push(named(mut b, std.meta.declared_use(s, "spatter.Limits")?, [])) }
+    let handle = "${std.meta.def_info(s, s.target).name}.handle"
+    let out: Vec<std.meta.Item> = []
+    for item in items {
+        match item {
+            .Fn { name, params, return_type, needs, overflow, body } if name == handle => {
+                let all = needs.clone()
+                for t in more { all.push(t) }
+                out.push(std.meta.Item.Fn { name: name.clone(), params: params.clone(), return_type, needs: all, overflow, body })
+            },
+            .Layer { name, params, needs, ops, target } => {
+                let all = needs.clone()
+                for t in more { all.push(t) }
+                out.push(std.meta.Item.Layer { name: name.clone(), params: params.clone(), needs: all, ops: ops.clone(), target })
+            },
+            _ => out.push(item.clone()),
+        }
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: out }
+}

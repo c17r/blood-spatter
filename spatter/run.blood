@@ -7,6 +7,9 @@ priv fn address_of(text: str) -> Option<u32> {
     match http.parse_ip(text) { .Some(.V4(addr)) => .Some(addr), _ => .None }
 }
 
+/// Ten years.
+priv const MAX_MINUTES: u64 = 5256000
+
 priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("spatter: $what")
     std.sys.IoError { path: "settings", kind: .Invalid }
@@ -17,9 +20,10 @@ priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
 ///
 /// Bad settings and a port already in use are explained on stderr before it fails.
 pub fn run() needs {
-    http.App, ConsoleControl, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
+    http.App, AppState, ConsoleControl, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
 } fails { std.sys.IoError, http.RouteConflict } {
-    let settings = try { load<Settings>()? } catch { e => fail refuse("$e") }
+    let all = try { snapshot()? } catch { e => fail refuse("$e") }
+    let settings = try { all.decode<Settings>()? } catch { e => fail refuse("$e") }
     match settings.log_level {
         "trace" | "debug" | "info" | "warn" | "error" => {},
         _ => fail refuse("log.level must be trace, debug, info, warn or error"),
@@ -28,6 +32,25 @@ pub fn run() needs {
         "auto" | "text" | "json" => {},
         _ => fail refuse("log.format must be auto, text or json"),
     }
+    if settings.token_minutes > MAX_MINUTES { fail refuse("auth.token_minutes is more than ten years") }
+    if settings.cookie_days > MAX_MINUTES / 1440 { fail refuse("auth.cookie_days is more than ten years") }
+    let options = AppOptions {
+        secret: settings.auth_secret.expose().to_owned(),
+        token_seconds: settings.token_minutes * 60,
+        cookie_seconds: settings.cookie_days * 86400,
+        secure_cookies: !is_development(),
+        limit_per_minute: settings.limit_per_minute,
+        address_header: settings.address_header.clone(),
+        cors_origins: list_setting(all, "cors.origins"),
+        cors_credentials: settings.cors_credentials,
+    }
+    // Lets the layers say what they need, and finds conflicting routes before the port is open.
+    let probe = http.RouterBuilder.new()
+    http.App.routes(mut probe)?
+    let problem = if AppState.uses_secret() { sign_in_problem(options) } else { "" }
+    if problem == "" { problem = cors_problem(options) }
+    if problem != "" { fail refuse(problem) }
+    AppState.configure(options)
     ConsoleControl.configure(settings.log_level, settings.log_format)
     let .Some(addr) = address_of(settings.address) else {
         fail refuse("server.address must be an IPv4 address such as 127.0.0.1 or 0.0.0.0")
@@ -45,11 +68,11 @@ pub fn run() needs {
 
     let env = environment()
     std.Log.log(.Info, "spatter", "listening on http://$at", [.Str("environment", env)])
-    let options = http.ServeOptions {
+    let serving = http.ServeOptions {
         addr,
         config: http.Config { max_body: settings.max_body },
         drain_ms: settings.shutdown_ms,
     }
-    http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    http.serve_on_signals(listener, signals, serving, { _ => .Continue })?
     std.Log.log(.Info, "spatter", "stopped")
 }

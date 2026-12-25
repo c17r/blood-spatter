@@ -1,6 +1,6 @@
 # Spatter product spec
 
-Status: **approved**. Milestones 1 and 2 of version 1 are built.
+Status: **approved**. Milestones 1 to 3 of version 1 are built.
 
 Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
 
@@ -169,6 +169,10 @@ test "only admins can remove a todo" {
 
 If an endpoint has `@spatter.auth` and `main` provides no sign-in layer, the app **doesn't compile**. Handlers that want to know who is calling ask for `needs { spatter.User }`.
 
+The app checks the password itself. Then `spatter.Auth.sign_in("ada", ["admin"])` sets a cookie, and `spatter.Auth.token("ada", ["admin"])` makes a token. `main` says which of them it accepts: `spatter.Auth.Cookie`, `spatter.Auth.Jwt` or `spatter.Auth.JwtAndCookie`.
+
+A policy is a function: `@spatter.auth(policy: can_edit)`. To limit how often one caller may use an endpoint, write `@spatter.limit(per_minute: 5)` and provide `spatter.RateLimit`.
+
 To protect a whole API, put `@spatter.auth` on the service and `public: true` on the exceptions, like `[Authorize]` and `[AllowAnonymous]`.
 
 ### For ASP.NET developers
@@ -196,7 +200,7 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 | Config | `app.toml`, then `app.<env>.toml`, then `.env`, then environment variables. Later ones win. Secrets never print |
 | Sign-in | JWT bearer tokens and signed cookies. `spatter.User` says who is calling |
 | Permissions | Roles and named policies, per endpoint |
-| Protection | Rate limits and CORS, off until configured |
+| Protection | Rate limits, per endpoint and for the whole app, and CORS. Off until configured |
 | API docs | `/openapi.json` and a docs page, on in development and off in production |
 | Database | Optional. The starter app uses `sql` with SQLite and migrations |
 | Testing | Sign in as anyone and call the app in memory |
@@ -206,7 +210,7 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 
 1. Pipeline, defaults, errors, config (**done**)
 2. Validation (**done**)
-3. Sign-in, permissions, rate limits, CORS
+3. Sign-in, permissions, rate limits, CORS (**done**)
 4. API docs
 5. Starter app, `spatter new`, `spatter dev`, guides (including "Coming from ASP.NET")
 
@@ -230,6 +234,8 @@ Not planned: a Blazor-style UI.
 - **Upgrades will break things.** Each Spatter release targets one Blood release, starting with 0.0.22. Blood's `dev` branch has already renamed `Todos.App` to `Todos.Http.App`.
 - **Rules can't be used everywhere yet.** Blood 0.0.22 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
+- **Requests are handled one at a time.** A slow handler holds up everyone else.
+- **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
 
 ## Decisions made
 
@@ -237,8 +243,8 @@ Not planned: a Blazor-style UI.
 2. **Middleware runs in Blood's order.** The last layer listed sees the request first. ASP.NET is the reverse, so the "Coming from ASP.NET" guide covers it.
 3. **Validation reports every invalid field at once**, with readable messages generated from the rules. `@spatter.validation(message: "..")` replaces the message of one field. Blood alone stops at the first.
 4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.App`.
-
 5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
+6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `auth.secret`.
 
 ## What has been checked
 
@@ -250,6 +256,6 @@ On Blood 0.0.22 and macOS, throwaway prototypes confirmed:
 - both sample apps compile and their tests pass, with stand-ins for `spatter.Auth`, `spatter.Defaults` and `spatter.run`
 - `@spatter.auth` with no sign-in layer is a compile error
 
-**Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. The docs will only show `spatter.Api`, and closing this properly is part of the sign-in work.
+**Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. Blood gives spatter no way to notice this, so the README warns about it.
 
-Not yet tried: whole-service `@spatter.auth`, sign-in with real tokens, `spatter dev`, and anything on Linux.
+Not yet tried: `spatter dev`, and anything on Linux.

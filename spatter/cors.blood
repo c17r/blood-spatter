@@ -1,0 +1,44 @@
+/// Letting pages on other sites call the app.
+///
+/// Covers [[Cors]].
+namespace spatter
+
+/// What is wrong with `origin`, or `""`. Browsers compare origins letter by letter, so one with a
+/// path or a final slash would never match.
+priv fn origin_problem(origin: str) -> str {
+    if origin == "*" { return "" }
+    let host = if origin.starts_with("https://") { origin[8..origin.len()] } else if origin.starts_with("http://") { origin[7..origin.len()] } else { "" }
+    if host == "" || host.contains("/") || host.contains("*") || std.text.ascii_lower_str(origin) != origin {
+        return "cors.origins has `$origin`. Write origins like https://app.example.com, in lower case and without a path"
+    }
+    ""
+}
+
+/// What is wrong with the settings, or `""`.
+priv fn cors_problem(o: AppOptions) -> str {
+    for origin in o.cors_origins {
+        let problem = origin_problem(origin)
+        if problem != "" { return problem }
+        if origin == "*" && o.cors_credentials { return "cors.credentials can't be combined with the origin *: list the sites" }
+    }
+    ""
+}
+
+/// Lets browsers call the app from the sites in `cors.origins`. Nothing is allowed until that is
+/// set. Goes after the sign-in layer in `provide`, so that pages can read a refusal too.
+pub layer Cors: http.App needs { http.App, AppState } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let o = AppState.options()
+        let config = http.CorsConfig {
+            allow_origins: o.cors_origins, allow_headers: "Content-Type, Authorization",
+            allow_credentials: o.cors_credentials, max_age_secs: .Some(600),
+        }
+        if req.header("Access-Control-Request-Method") is .Some(_) {
+            if req.cors_preflight(config) is .Some(answer) { return answer }
+        }
+        let res = http.App.handle(mut req)
+        req.apply_cors(mut res, config)
+        res
+    }
+    ..
+}
