@@ -30,6 +30,7 @@ Both are compiled, typed and deployed as one program. Spatter is much smaller. I
 | `database/migrations/` | `sql.Migration`, run when the app starts |
 | `#[model]` | SQL, with rows as structs |
 | `db::query!("..{id}")` | `sql"..$id"` |
+| Pages with Inertia | functions that return HTML, or files in `templates/`: see [Pages](pages.md) |
 | Queued jobs and the scheduler | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
 | `app.get("/todos").await` in a test | `http.call(.Get, "/todos")` |
 | `/up` | `/health` |

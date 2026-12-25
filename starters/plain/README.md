@@ -24,4 +24,4 @@ docker build -t starter_plain .
 docker run -p 8080:8080 -v starter_plain_data:/data starter_plain
 ```
 
-The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.
+The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md), [pages](https://github.com/c17r/blood-spatter/blob/dev/docs/pages.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.

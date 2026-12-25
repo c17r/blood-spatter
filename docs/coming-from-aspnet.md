@@ -67,7 +67,7 @@ In ASP.NET, the first `app.Use..` sees the request first. Here **the last layer 
 
 ```blood
 provide {
-    spatter.Host, Todos.Memory, Todos.Http.App,          // the app
+    spatter.Host, Todos.Memory, Todos.Http.App,     // the app
     spatter.RateLimit, spatter.Auth.Cookie,         // seen third, second
     spatter.Defaults                                // seen first
 } { .. }
@@ -114,6 +114,6 @@ You write SQL, and values in it are sent as parameters. See [Database](database.
 
 There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for registering and signing in into your app. It has no password reset, e-mail confirmation or lockout.
 
-### Pages are code
+### Pages are functions
 
 [Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. Forms, sessions and SignalR-style connections are planned.

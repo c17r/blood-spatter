@@ -98,7 +98,7 @@ That has two consequences:
 - Several requests are handled at a time, as with the workers of PHP-FPM, but they **share the same layers**. Keep values that change in a `std.sync.Shared`. A layer that doesn't is refused when you build. How many requests at a time is [a setting](production.md#how-much-it-can-take).
 - A bug, such as an index out of range, **ends the whole app** instead of one request. Run it under something that restarts it, as [Running in production](production.md) explains.
 
-You deploy one compiled file and `app.toml`. There is no PHP, Composer or `vendor` folder on the server.
+You deploy one compiled file, `app.toml` and `public`, if you have it. There is no PHP, Composer or `vendor` folder on the server.
 
 ### Mistakes show up when you build
 

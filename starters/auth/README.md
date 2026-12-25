@@ -39,4 +39,4 @@ docker run -p 8080:8080 -v starter_auth_data:/data --env-file .env starter_auth
 
 Outside development, browsers only get the sign-in cookie over HTTPS, so put a proxy in front.
 
-The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.
+The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md), [pages](https://github.com/c17r/blood-spatter/blob/dev/docs/pages.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.

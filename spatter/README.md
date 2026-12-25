@@ -147,7 +147,7 @@ Good to know:
 
 - A sign-in is valid until it expires. Taking away a role, or signing out, doesn't end cookies and tokens that were copied elsewhere. Changing `auth.secret` ends all of them.
 - Cookies are only sent over HTTPS, except when `SPATTER_ENV` is `development`. Other sites can't send them along with a form or a script, but they can with a link, so a `GET` should never change anything.
-- Always use `spatter.Api` with `@spatter.auth`. On a service that derives Blood's plain `http.Api`, it **compiles and protects nothing**.
+- Always use `spatter.Api` or `spatter.Pages` with `@spatter.auth`. On a service that derives Blood's plain `http.Api`, it **compiles and protects nothing**.
 
 ## Rate limits
 
@@ -205,6 +205,7 @@ Outside development both addresses answer `404`. `docs.enabled = true` turns the
 
 Limits:
 
+- Pages are left out, because the docs are for programs.
 - Only services that derive `spatter.Api` are described in full. One that derives `http.Api` is missing, or shows up without its types when another service mounts it.
 - Comments on types and their fields don't reach the docs, because Blood 0.0.23 doesn't pass them on. A field with `@spatter.validation(message: "..")` shows that message.
 - A rule that isn't a range or a length shows as "Has a rule of its own". Enums whose variants hold something, and fields with a hand-written JSON name (`rename:`), aren't described.
@@ -291,7 +292,7 @@ See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS
 
 ### Pages
 
-`@derive(spatter.Pages)` turns the functions of a service into HTML pages, and `spatter.PublicFiles` serves images, styles and scripts. See the [guide](../docs/pages.md).
+`@derive(spatter.Pages)` turns the functions of a service into HTML pages, `spatter.PublicFiles` serves images, styles and scripts, and `spatter.asset(..)` gives their addresses. The HTML can be in template files. See the [guide](../docs/pages.md).
 
 ### Background jobs
 

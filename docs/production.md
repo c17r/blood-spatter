@@ -18,7 +18,7 @@
 blood build -o my-shop
 ```
 
-The result is one program that doesn't need Blood to run. It reads `app.toml` from the folder it starts in, so copy that along. It only runs on the system it was built on: build it on Linux for Linux. For processors that are older than Blood expects, set `BLOOD_CPU=generic` when you build.
+The result is one program that doesn't need Blood to run. It reads `app.toml` from the folder it starts in, so copy that along, and the folder `public` if the app has public files. It only runs on the system it was built on: build it on Linux for Linux. For processors that are older than Blood expects, set `BLOOD_CPU=generic` when you build.
 
 ## Docker
 
@@ -54,8 +54,6 @@ RestartSec=1
 [Install]
 WantedBy=multi-user.target
 ```
-
-If the app has public files, copy the folder `public` into `WorkingDirectory` as well.
 
 Then run `systemctl enable --now my-shop`. The user needs to be able to write in the folder of the database, and nobody else should be able to read `/etc/my-shop.env`.
 
@@ -108,7 +106,7 @@ The app handles several requests at a time: 4 for each processor, and at least 8
 
 Blood's server keeps at most 10,000 connections open, and closes any beyond that without an answer. Spatter has no setting for it. The operating system's limit on open files (`ulimit -n`) counts too, and is often lower: 1,024 on many Linux servers. With systemd, raise it with `LimitNOFILE=20000` under `[Service]`.
 
-Checking a password takes about 0.2 seconds of a processor's time on purpose, so many people signing in at once still slow everyone down. Leave slow work such as sending e-mail to another program.
+Checking a password takes about 0.2 seconds of a processor's time on purpose, so many people signing in at once still slow everyone down. Do slow work such as sending e-mail in a [background job](jobs.md).
 
 SQLite lets many requests read at once and one write at a time. The others wait up to 5 seconds, and then get a `500`.
 

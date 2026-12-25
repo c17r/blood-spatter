@@ -1,6 +1,6 @@
 # Spatter product spec
 
-Status: **approved**. All of version 1 is built. Version 2 is next.
+Status: **approved**. All of version 1 is built, and version 2 is under way.
 
 Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
 
@@ -287,7 +287,7 @@ Not included: priorities, named queues, chains of jobs, a dashboard, and a separ
 
 ### Not in version 2
 
-Sign-in with Google, Microsoft and GitHub, sending e-mail, translations, an admin panel, and browser refresh in `spatter dev`.
+Sign-in with Google, Microsoft and GitHub, sending e-mail, translations and an admin panel.
 
 ## Later versions
 
@@ -308,7 +308,7 @@ Not planned: a Blazor-style UI.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
 - **Docs can't describe fields.** Blood 0.0.23 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
-- **Only `spatter.Api` endpoints run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
+- **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
 - **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
 - **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
 
@@ -317,7 +317,7 @@ Not planned: a Blazor-style UI.
 1. **Endpoints are open by default**, as in ASP.NET. Sign-in is something an app adds.
 2. **Middleware runs in Blood's order.** The last layer listed sees the request first. ASP.NET is the reverse, so the "Coming from ASP.NET" guide covers it.
 3. **Validation reports every invalid field at once**, with readable messages generated from the rules. `@spatter.validation(message: "..")` replaces the message of one field. Blood alone stops at the first.
-4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.Http.App`.
+4. **Protection is part of `spatter.Api` and `spatter.Pages`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.Http.App`.
 5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
 6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `auth.secret`.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
@@ -325,6 +325,7 @@ Not planned: a Blazor-style UI.
 9. **Two starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. PostgreSQL is explained in a guide.
 10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. Pages in the browser refresh themselves.
 11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. Ready-made downloads come later.
+12. **Templates are compiled**, not read when the app starts, so that a mistake in one stops the build. They use the syntax Blood has for HTML instead of one of their own. The price is a generated file, `views.blood`, that belongs in git.
 
 ## What has been checked
 
@@ -333,10 +334,11 @@ On Blood 0.0.23, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 - all tests of the framework, the command, the example and both starters
 - `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
 - the `Dockerfile` of a new app
-- pages and public files, also of 300 MB
+- pages, public files, also of 300 MB, and template files
+- on macOS, the steps of the guides to getting started, pages and background jobs
 - background jobs, with SQLite and PostgreSQL 18, through crashes, restarts and with up to four copies of the app
 
-On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
+On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of the other guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
 
 **Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. Blood gives spatter no way to notice this, so the README warns about it.
 
