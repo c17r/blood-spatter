@@ -1,0 +1,13 @@
+/// `spatter.sql`: what spatter keeps in a database, for apps that have one. SQLite and PostgreSQL.
+Package {
+    name: "spatter.sql"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "spatter", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

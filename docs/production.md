@@ -61,7 +61,7 @@ Then run `systemctl enable --now my-shop`. The user needs to be able to write in
 
 An error your code declares, such as `std.NotFound`, is an ordinary answer. A bug, such as an index out of range, ends the whole program, and the requests in progress with it. With a restart, that costs you about a second.
 
-When you stop the app, with Ctrl-C or the signal that Docker and systemd send, it takes no new requests and gives open ones 5 seconds to finish. `server.shutdown_ms` changes that.
+When you stop the app, with Ctrl-C or the signal that Docker and systemd send, it takes no new requests and gives open ones 5 seconds to finish. `server.shutdown_ms` changes that. [Background jobs](jobs.md) that are running then get as long again. Docker ends a container after 10 seconds, so raise its limit together with this one.
 
 `GET /health` answers `200` while the app runs, for monitoring. It doesn't look at the database.
 

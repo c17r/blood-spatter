@@ -1,0 +1,115 @@
+namespace spatter.sql
+
+pub struct Refused { pub why: str }
+
+@derive(spatter.Jobs)
+@spatter.keep(days: 1)
+pub service Mail {
+    fn send(name: str) -> () fails { Refused }
+    @spatter.scheduled(cron: "0 3 * * *")
+    fn tidy() -> ()
+}
+
+priv layer Mail.Test: Mail {
+    fn send(name: str) -> () fails { Refused } { if name == "nobody" { fail Refused { why: "it's late" } } }
+    fn tidy() -> () {}
+}
+
+/// What waits, fails and finished, and how often it was tried.
+priv fn overview() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, args, tries, state FROM spatter_jobs ORDER BY id".query_as<Next>()?
+    std.text.join(["${r.id} ${r.state} ${r.tries}" for r in rows], ", ")
+}
+
+test "jobs run, fail, are tried again and removed" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+        Mail.Queue.send("Ada")?
+        Mail.Queue.after(days: 2).send("nobody")?
+        assert overview()? == "1 waiting 0, 2 waiting 0"
+        assert spatter.Jobs.run_all()? == 6
+        assert overview()? == "1 finished 1, 2 failed 5"
+        let failed = spatter.Jobs.failed()?
+        assert failed.len() == 1 && failed[0].error == "Refused { why: \"it's late\" }"
+        assert failed[0].name == "spatter.sql.Mail.send" && failed[0].args == "{\"name\":\"nobody\"}"
+        assert failed[0].queued_at.starts_with("20") && failed[0].ended_at >= failed[0].queued_at
+        assert spatter.Jobs.finished()?.len() == 1
+
+        spatter.Jobs.retry(2)?
+        assert overview()? == "1 finished 1, 2 waiting 0"
+        assert spatter.Jobs.run_all()? == 5
+        spatter.Jobs.remove(2)?
+        spatter.Jobs.remove(1)?
+        Mail.Queue.send("Ada")?
+        assert overview()? == "3 waiting 0"
+    }
+}
+
+priv fn order(name: str, works: bool) needs { sql.Db, spatter.Jobs.Store } fails { sql.Error, spatter.Jobs.Error } {
+    sql.tx_write({ tx =>
+        let _ = tx.exec(sql"INSERT INTO orders(name) VALUES($name)")?
+        Mail.Queue.in_tx(tx.id()).send(name)?
+        Mail.Queue.after(minutes: 5).in_tx(tx.id()).send(name)?
+        if !works { fail sql.Error.NotFound }
+    })?
+}
+
+test "a job in a transaction lives and dies with it" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+        sql.Db.exec_script("CREATE TABLE orders(name TEXT NOT NULL)")?
+        order("Ada", true)?
+        order("Bo", false) catch { _ => {} }
+        assert sql"SELECT count(*) FROM orders".scalar<i64>()? == 1
+        assert overview()? == "1 waiting 0, 2 waiting 0"
+    }
+}
+
+test "a job belongs to one worker until its time is up" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
+        let names: Vec<str> = ["spatter.sql.Mail.send"]
+        Mail.Queue.send("Ada")?
+        Mail.Queue.after(minutes: 1).send("Bo")?
+        let .Some(first) = spatter.Jobs.Source.take(names, 0, 60000, false)? else { fail sql.Error.NotFound }
+        assert first.id == 1 && first.tries == 1 && !first.interrupted
+        assert spatter.Jobs.Source.take(names, 0, 60000, false)? is .None
+        assert spatter.Jobs.Source.take(["other"], 0, 60000, true)? is .None
+
+        // As if the app had stopped a minute ago.
+        spatter.Jobs.Source.renew(1, 1, 0, -1)?
+        let .Some(second) = spatter.Jobs.Source.take(names, 0, 60000, false)? else { fail sql.Error.NotFound }
+        assert second.id == 1 && second.tries == 2 && second.interrupted
+        // The first worker comes back too late.
+        spatter.Jobs.Source.end(1, 1, 0, .GivenUp { error: "late" })?
+        assert overview()? == "1 running 2, 2 waiting 0"
+        spatter.Jobs.Source.end(1, 2, 0, .Interrupted)?
+        assert overview()? == "1 waiting 1, 2 waiting 0"
+    }
+}
+
+test "a schedule fires once, for whoever is first" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
+        let name = "spatter.sql.Mail.tidy"
+        assert spatter.Jobs.Source.due(name, "0 3 * * *", 100)? == 100
+        assert spatter.Jobs.Source.due(name, "0 3 * * *", 200)? == 100
+        spatter.Jobs.Source.advance(name, 100, 200, true)?
+        spatter.Jobs.Source.advance(name, 100, 200, true)?
+        assert overview()? == "1 waiting 0"
+        spatter.Jobs.Source.advance(name, 200, 300, false)?
+        assert overview()? == "1 waiting 0"
+        assert spatter.Jobs.Source.due(name, "0 3 * * *", 900)? == 300
+        assert spatter.Jobs.Source.due(name, "0 4 * * *", 900)? == 900
+    }
+}
+
+test "kept jobs go after their time" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+        for name in ["Ada", "nobody"] { Mail.Queue.send(name)? }
+        let _ = spatter.Jobs.run_all()?
+        spatter.Jobs.Source.prune("spatter.sql.Mail.send", 0, 1)?
+        assert overview()? == "1 finished 1, 2 failed 5"
+        let _ = sql"UPDATE spatter_jobs SET ended_at = ended_at - 90000000".exec()?
+        spatter.Jobs.Source.prune("other", 0, 1)?
+        assert overview()? == "1 finished 1, 2 failed 5"
+        spatter.Jobs.Source.prune("spatter.sql.Mail.send", 0, 1)?
+        assert overview()? == "2 failed 5"
+    }
+}

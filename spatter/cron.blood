@@ -1,0 +1,97 @@
+/// The times of [[scheduled]], in UTC: `minute hour day-of-month month day-of-week`.
+///
+/// Each part is `*`, a number, a range `1-5`, a step `*/15` or `9-17/2`, or several of those with
+/// commas. Months and days of the week also have names, such as `JAN` and `MON`, and Sunday is `0`
+/// or `7`. When both a day of the month and a day of the week are given, either is enough, as in
+/// every other cron. Blood's `schedule` package has the same and more, but its name clashes with
+/// the attribute, and each app would have to grant it access to the clock.
+namespace spatter
+
+/// Which values each part allows, a bit for each.
+@derive(Copy, Eq, Show)
+priv struct Cron { priv minutes: u64, priv hours: u64, priv days: u64, priv months: u64, priv weekdays: u64, priv either_day: bool }
+
+priv const MONTH_NAMES: str = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+priv const DAY_NAMES: str = "SUNMONTUEWEDTHUFRISAT"
+
+/// A number, or a name from `names`, the first of which means `first`.
+priv fn cron_value(text: str, names: str, first: u64) -> Option<u64> {
+    if text.len() == 3 && names != "" {
+        let upper = std.text.ascii_upper_str(text)
+        for i in 0..names.len() / 3 { if names[i * 3..i * 3 + 3] == upper { return .Some(first + i) } }
+    }
+    if text.is_empty() || text.len() > 2 || !std.bytes.of_str(text).all({ c => c >= '0' && c <= '9' }) { return .None }
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+/// The bits for one part, whose values go from `low` to `high`.
+priv fn cron_part(text: str, low: u64, high: u64, names: str) -> Option<u64> {
+    let bits: u64 = 0
+    for piece in text.split(",") {
+        let sides = piece.split("/")
+        if sides.len() > 2 { return .None }
+        let step: u64 = 1
+        if sides.len() == 2 {
+            let .Some(n) = cron_value(sides[1], "", 0) else { return .None }
+            if n == 0 { return .None }
+            step = n
+        }
+        let from = low
+        let to = high
+        if sides[0] != "*" {
+            let ends = sides[0].split("-")
+            if ends.len() > 2 { return .None }
+            let .Some(a) = cron_value(ends[0], names, low) else { return .None }
+            from = a
+            if ends.len() == 2 {
+                let .Some(z) = cron_value(ends[1], names, low) else { return .None }
+                to = z
+            } else if sides.len() == 1 {
+                to = a
+            } else if high == 7 {
+                // `1/2` is Monday, Wednesday and Friday, not also the Sunday after.
+                from = a % 7
+                to = 6
+            }
+        }
+        if from < low || to > high || from > to { return .None }
+        let v = from
+        while v <= to { bits = bits | (1u64 << v); v += step }
+    }
+    .Some(bits)
+}
+
+priv fn parse_cron(text: str) -> Option<Cron> {
+    let parts = [p.clone() for p in text.trim().split(" ") if p != ""]
+    if parts.len() != 5 { return .None }
+    let .Some(minutes) = cron_part(parts[0], 0, 59, "") else { return .None }
+    let .Some(hours) = cron_part(parts[1], 0, 23, "") else { return .None }
+    let .Some(days) = cron_part(parts[2], 1, 31, "") else { return .None }
+    let .Some(months) = cron_part(parts[3], 1, 12, MONTH_NAMES) else { return .None }
+    let .Some(weekdays) = cron_part(parts[4], 0, 7, DAY_NAMES) else { return .None }
+    if weekdays & 128 != 0 { weekdays = weekdays | 1 }
+    .Some(Cron { minutes, hours, days, months, weekdays, either_day: !parts[2].starts_with("*") && !parts[4].starts_with("*") })
+}
+
+/// How many days ahead to look. Every date comes back within that, also a February 29 on a Sunday.
+priv const FAR: i64 = 15000
+
+/// The first time after `now`, both in milliseconds since 1970. `None` for a date that doesn't exist.
+priv fn next_time(cron: Cron, now: i64) -> Option<i64> {
+    let start = now / 60000 + 1
+    let day = start / 1440
+    let minute = (start % 1440).to_u64()
+    for d in day..day + FAR {
+        let date = std.time.at_offset(std.time.Timestamp { ns: d * 86400000000000 }, 0)
+        let on_day = cron.days & (1u64 << date.date.day.to_u64()) != 0
+        let on_weekday = cron.weekdays & (1u64 << ((d + 4) % 7).to_u64()) != 0
+        let fits = if cron.either_day { on_day || on_weekday } else { on_day && on_weekday }
+        if fits && cron.months & (1u64 << date.date.month.to_u64()) != 0 {
+            for m in minute..1440u64 {
+                if cron.hours & (1u64 << (m / 60)) != 0 && cron.minutes & (1u64 << (m % 60)) != 0 { return .Some((d * 1440 + m.to_i64()) * 60000) }
+            }
+        }
+        minute = 0
+    }
+    .None
+}

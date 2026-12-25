@@ -240,7 +240,8 @@ Sources, where later ones win and every file is optional:
 | `server.address` | `127.0.0.1` | Use `0.0.0.0` in a container |
 | `server.max_body` | `1048576` | Bytes |
 | `server.workers` | 4 for each processor, at least 8 | How many requests are handled at a time |
-| `server.shutdown_ms` | `5000` | How long open requests may take to finish |
+| `server.shutdown_ms` | `5000` | How long open requests, and then background jobs, may take to finish |
+| `jobs.workers` | `2` | How many background jobs run at a time. `0` leaves them to other copies of the app |
 | `auth.secret` | | Signs cookies and tokens. Needed for sign-in |
 | `auth.cookie_days` | `14` | How long a sign-in with a cookie lasts |
 | `auth.token_minutes` | `60` | How long a token is accepted |
@@ -285,6 +286,10 @@ let shop = spatter.load<Shop>()?
 ## Running in production
 
 See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS, run the app under something that restarts it, and set `server.workers` if the default number of requests at a time doesn't suit it.
+
+### Background jobs
+
+`@derive(spatter.Jobs)` turns the functions of a service into jobs that run after the response, again when they fail, or on a schedule. See the [guide](../docs/jobs.md).
 
 ### Several requests at a time
 

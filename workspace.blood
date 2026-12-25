@@ -1,5 +1,5 @@
 Workspace {
-    members: ["spatter", "cli", "examples/todo", "starters/plain", "starters/auth"]
+    members: ["spatter", "spatter-sql", "cli", "examples/todo", "starters/plain", "starters/auth"]
     toolchain: "0.0.22"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

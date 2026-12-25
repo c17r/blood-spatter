@@ -1,0 +1,467 @@
+/// Background jobs: work that happens after the response, again when it fails, or on a schedule.
+///
+/// Covers [[spatter.Jobs]], [[retry]], [[keep]], [[scheduled]], [[spatter.Jobs.failed]],
+/// [[spatter.Jobs.finished]], [[spatter.Jobs.retry]], [[spatter.Jobs.remove]], [[spatter.Jobs.run_all]],
+/// [[spatter.Jobs.Memory]].
+///
+/// `jobs_derive.blood` writes the code that queues and calls a job, and `jobs_run.blood` runs them.
+namespace spatter
+
+/// Turns the functions of a `service` into background jobs. For `service Emails` it generates
+/// `Emails.Queue`, which has every function again and queues it, and `Emails.Jobs`, the layer that
+/// lets the app run them:
+///
+///     Emails.welcome("Ada")?                              // now
+///     Emails.Queue.welcome("Ada")?                        // as soon as a worker is free
+///     Emails.Queue.after(minutes: 10).welcome("Ada")?
+///     Emails.Queue.in_tx(tx.id()).welcome("Ada")?         // only if the transaction succeeds
+///
+/// An app lists where jobs are kept ([[spatter.Jobs.Memory]], or `spatter.sql.Jobs` of the
+/// `spatter.sql` package), then its own layer for `Emails`, then `Emails.Jobs`. [[run]] does the rest.
+///
+/// A job that fails is tried again, five times in total unless [[spatter.retry]] says otherwise. A
+/// job can run twice, because one that was interrupted starts again.
+@deriver(
+    spatter.derive_jobs,
+    outputs: [
+        "struct {T}.Queue",
+        "struct {T}.Plan",
+        "fn {T}.Queue.after",
+        "fn {T}.Queue.in_tx",
+        "fn {T}.Plan.after",
+        "fn {T}.Plan.in_tx",
+        "fn {T}.Queue.{op}",
+        "fn {T}.Plan.{op}",
+        "layer {T}.Jobs",
+    ],
+    uses: [
+        spatter.retry,
+        spatter.keep,
+        spatter.scheduled,
+        spatter.Delay,
+        spatter.Jobs.Store,
+        spatter.Jobs.Handlers,
+        spatter.internal.JobPlan,
+        spatter.internal.BadArgument,
+        spatter.internal.plan_now,
+        spatter.internal.plan_after,
+        spatter.internal.plan_in_tx,
+        spatter.internal.put_arg,
+        spatter.internal.take_arg,
+        spatter.internal.broken_rule,
+        spatter.internal.queue,
+        spatter.internal.job_kind,
+        spatter.internal.add_kinds,
+        spatter.internal.is_job,
+        spatter.internal.job_done,
+        spatter.internal.job_failed,
+        spatter.internal.show_field,
+    ],
+)
+pub trait spatter.Jobs {}
+
+/// How often a job is tried in total before it is given up: `@spatter.retry(times: 3)`. Without
+/// this, 5. `times: 1` never tries again.
+pub trait retry {}
+
+/// Keeps finished jobs for [[spatter.Jobs.finished]]: `@spatter.keep(days: 7)`. On a service it
+/// applies to every job without its own. Without this they are deleted at once. What is kept
+/// includes the arguments.
+pub trait keep {}
+
+/// Runs a job at set times: `@spatter.scheduled(cron: "0 3 * * *")` is every night at 3:00. Times are
+/// UTC. When several copies of the app run, one of them runs it.
+///
+/// A time that passed while the app was off is made up for once at the next start, however many
+/// there were. `if_missed: .Skip` waits for the next one instead.
+pub trait scheduled {}
+
+/// How long to wait, added up: `after(hours: 1, minutes: 30)`.
+pub struct Delay { pub seconds: u64 = 0, pub minutes: u64 = 0, pub hours: u64 = 0, pub days: u64 = 0 }
+
+/// A job as [[spatter.Jobs.failed]] and [[spatter.Jobs.finished]] list it.
+@derive(std.Json, Eq, Show)
+pub struct Job {
+    pub id: u64,
+    /// The function, such as `shop.Emails.welcome`.
+    pub name: str,
+    /// Its arguments, as a JSON object.
+    pub args: str,
+    /// How often it was started.
+    pub tries: u64,
+    /// Why the last try failed, or `""`.
+    pub error: str,
+    /// When it was queued, such as `2026-12-24T18:30:00Z`.
+    pub queued_at: str,
+    /// When it finished or was given up.
+    pub ended_at: str,
+}
+
+/// The place where jobs are kept didn't work, for example because the database is down. An endpoint
+/// that fails with it answers `500`.
+@derive(Eq, Show)
+pub struct spatter.Jobs.Error { pub message: str }
+
+impl http.Status for spatter.Jobs.Error { fn status(e: Self) -> u16 { 500 } }
+
+/// A job on its way into a store.
+pub struct spatter.Jobs.New { pub name: str, pub args: str, pub delay_ms: i64, pub tx: Option<u64> }
+
+@derive(Copy, Eq, Show)
+pub enum spatter.Jobs.Listed { Failed, Finished }
+
+/// Where jobs are kept, for the code that queues and lists them.
+pub service spatter.Jobs.Store {
+    fn add(job: spatter.Jobs.New) -> () fails { spatter.Jobs.Error }
+    /// The newest 1000 jobs that failed or finished, newest first.
+    fn list(which: spatter.Jobs.Listed) -> Vec<Job> fails { spatter.Jobs.Error }
+    /// Makes a failed job wait again, with no tries used. `false` when there is no such job.
+    fn retry(id: u64) -> bool fails { spatter.Jobs.Error }
+    /// Deletes a failed or finished job. `false` when there is no such job.
+    fn remove(id: u64) -> bool fails { spatter.Jobs.Error }
+}
+
+/// A job that a worker took. `tries` counts this one, and says which take it was: a store ignores
+/// what is reported about an earlier one.
+pub struct spatter.Jobs.Taken {
+    pub id: u64,
+    pub name: str,
+    pub args: str,
+    pub tries: u64,
+    /// Whether the try before was cut short, because the app stopped.
+    pub interrupted: bool,
+}
+
+/// How a try ended.
+pub enum spatter.Jobs.Ended {
+    Done { keep: bool },
+    /// Try again after `delay_ms`.
+    Again { error: str, delay_ms: i64 },
+    GivenUp { error: str },
+    /// Given up without running it again, because the try before was the last one.
+    Abandoned { error: str },
+    /// The app is stopping, so another try starts this one over. It doesn't count.
+    Interrupted,
+}
+
+/// Where jobs are kept, for the code that runs them. Every layer that provides
+/// [[spatter.Jobs.Store]] provides this too.
+///
+/// `now` is the time in Unix milliseconds. A store that knows the time better, such as a database
+/// that several copies of the app share, uses its own.
+pub service spatter.Jobs.Source {
+    /// Whether there is a store at all.
+    fn exists() -> bool
+    /// Takes the job that is due longest among those called one of `names`, or any waiting one if
+    /// `early`. For `lease_ms`, unless renewed, nobody else gets it.
+    fn take(names: Vec<str>, now: i64, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> fails { spatter.Jobs.Error }
+    fn renew(id: u64, tries: u64, now: i64, lease_ms: i64) -> () fails { spatter.Jobs.Error }
+    fn end(id: u64, tries: u64, now: i64, how: spatter.Jobs.Ended) -> () fails { spatter.Jobs.Error }
+    /// The names of all jobs that wait.
+    fn waiting() -> Vec<str> fails { spatter.Jobs.Error }
+    /// Deletes jobs called `name` that finished more than `days` ago.
+    fn prune(name: str, now: i64, days: u64) -> () fails { spatter.Jobs.Error }
+    /// When the schedule of `name` is due. Remembers `next` for one that is new or has another `cron`.
+    fn due(name: str, cron: str, next: i64) -> i64 fails { spatter.Jobs.Error }
+    /// Moves the schedule of `name` from `was` to `next`, and queues the job if `queue`, both or
+    /// neither. Does nothing when another copy of the app was first.
+    fn advance(name: str, was: i64, next: i64, queue: bool) -> () fails { spatter.Jobs.Error }
+}
+
+priv fn no_store() -> spatter.Jobs.Error { spatter.Jobs.Error { message: "the app doesn't say where jobs are kept" } }
+
+/// What an app without jobs has, and what every other layer for this wraps. Part of [[spatter.Base]].
+pub layer spatter.Jobs.Source.None: spatter.Jobs.Source {
+    fn exists() -> bool { false }
+    fn take(names: Vec<str>, now: i64, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> fails { spatter.Jobs.Error } { fail no_store() }
+    fn renew(id: u64, tries: u64, now: i64, lease_ms: i64) -> () fails { spatter.Jobs.Error } { fail no_store() }
+    fn end(id: u64, tries: u64, now: i64, how: spatter.Jobs.Ended) -> () fails { spatter.Jobs.Error } { fail no_store() }
+    fn waiting() -> Vec<str> fails { spatter.Jobs.Error } { fail no_store() }
+    fn prune(name: str, now: i64, days: u64) -> () fails { spatter.Jobs.Error } { fail no_store() }
+    fn due(name: str, cron: str, next: i64) -> i64 fails { spatter.Jobs.Error } { fail no_store() }
+    fn advance(name: str, was: i64, next: i64, queue: bool) -> () fails { spatter.Jobs.Error } { fail no_store() }
+}
+
+/// What the app knows about a job from its attributes.
+pub struct spatter.Jobs.Kind {
+    pub name: str,
+    pub tries: u64,
+    pub keep_days: u64,
+    /// `""` for a job without a schedule.
+    pub cron: str,
+    pub skip_missed: bool,
+}
+
+pub enum spatter.Jobs.Outcome { Done, Failed { error: str }, Unknown }
+
+/// The jobs the app can run. Each `Emails.Jobs` layer adds its own to those beneath it.
+pub service spatter.Jobs.Handlers {
+    fn kinds() -> Vec<spatter.Jobs.Kind> { [] }
+    fn run(name: str, args: str) -> spatter.Jobs.Outcome { .Unknown }
+}
+
+/// What an app without jobs has, and what every other layer for this wraps. Part of [[spatter.Base]].
+pub layer spatter.Jobs.Handlers.None: spatter.Jobs.Handlers {}
+
+/// The jobs that were given up, newest first. They stay until [[spatter.Jobs.retry]] or
+/// [[spatter.Jobs.remove]]. At most 1000.
+pub fn spatter.Jobs.failed() -> Vec<Job> needs { spatter.Jobs.Store } fails { spatter.Jobs.Error } {
+    spatter.Jobs.Store.list(.Failed)?
+}
+
+/// The finished jobs that [[spatter.keep]] keeps, newest first. At most 1000.
+pub fn spatter.Jobs.finished() -> Vec<Job> needs { spatter.Jobs.Store } fails { spatter.Jobs.Error } {
+    spatter.Jobs.Store.list(.Finished)?
+}
+
+/// Queues a failed job again, with all its tries.
+pub fn spatter.Jobs.retry(id: u64) needs { spatter.Jobs.Store } fails { spatter.Jobs.Error, std.NotFound } {
+    if !spatter.Jobs.Store.retry(id)? { fail std.NotFound {} }
+}
+
+/// Deletes a failed or finished job.
+pub fn spatter.Jobs.remove(id: u64) needs { spatter.Jobs.Store } fails { spatter.Jobs.Error, std.NotFound } {
+    if !spatter.Jobs.Store.remove(id)? { fail std.NotFound {} }
+}
+
+/// `ms` since 1970 as a text, or `""` for `0`.
+pub fn spatter.internal.time_text(ms: i64) -> str {
+    if ms <= 0 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1000000000 })
+}
+
+@derive(Copy, Eq)
+priv enum JobState { Waiting, Running, Failed, Finished }
+
+priv struct MemoryJob {
+    priv id: u64, priv name: str, priv args: str, priv state: JobState, priv tries: u64, priv error: str,
+    /// How long to wait, until a worker has seen the job and set `run_at`. The one who queues a job
+    /// then doesn't need a clock.
+    priv delay_ms: Option<i64>,
+    /// When it may run, or while it runs, until when nobody else may take it.
+    priv run_at: i64, priv queued_at: i64, priv ended_at: i64,
+}
+
+priv struct MemorySchedule { priv name: str, priv cron: str, priv due: i64 }
+
+priv struct MemoryJobs { priv last_id: u64, priv jobs: Vec<MemoryJob>, priv schedules: Vec<MemorySchedule> }
+
+priv fn push_job(mut m: MemoryJobs, name: str, args: str, delay_ms: i64) {
+    m.last_id += 1
+    m.jobs.push(MemoryJob {
+        id: m.last_id, name: name.clone(), args: args.clone(), state: .Waiting, tries: 0, error: "",
+        delay_ms: .Some(delay_ms), run_at: 0, queued_at: 0, ended_at: 0,
+    })
+}
+
+priv fn later(now: i64, ms: i64) -> i64 { if ms > std.i64.MAX - now { std.i64.MAX } else { now + ms } }
+
+priv fn take_from(mut m: MemoryJobs, names: Vec<str>, now: i64, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> {
+    let best: Option<u64> = .None
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].delay_ms is .Some(ms) {
+            m.jobs[i].run_at = later(now, ms)
+            m.jobs[i].queued_at = now
+            m.jobs[i].delay_ms = .None
+        }
+        let j = m.jobs[i]
+        let free = j.run_at <= now || (early && j.state == .Waiting)
+        if !free || !(j.state == .Waiting || j.state == .Running) || !names.contains(j.name) { continue }
+        match best {
+            .Some(b) => if j.run_at < m.jobs[b].run_at { best = .Some(i) },
+            .None => best = .Some(i),
+        }
+    }
+    let .Some(i) = best else { return .None }
+    let interrupted = m.jobs[i].state == .Running
+    m.jobs[i].state = .Running
+    m.jobs[i].tries += 1
+    m.jobs[i].run_at = later(now, lease_ms)
+    .Some(spatter.Jobs.Taken { id: m.jobs[i].id, name: m.jobs[i].name.clone(), args: m.jobs[i].args.clone(), tries: m.jobs[i].tries, interrupted })
+}
+
+priv fn end_in(mut m: MemoryJobs, id: u64, tries: u64, now: i64, how: spatter.Jobs.Ended) {
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].id != id || m.jobs[i].tries != tries || m.jobs[i].state != .Running { continue }
+        match how {
+            .Done { keep } => {
+                if !keep { m.jobs.retain({ j => j.id != id }); return }
+                m.jobs[i].state = .Finished
+                m.jobs[i].error = ""
+                m.jobs[i].ended_at = now
+            },
+            .Again { error, delay_ms } => {
+                m.jobs[i].state = .Waiting
+                m.jobs[i].error = error.clone()
+                m.jobs[i].run_at = later(now, delay_ms)
+            },
+            .GivenUp { error } => {
+                m.jobs[i].state = .Failed
+                m.jobs[i].error = error.clone()
+                m.jobs[i].ended_at = now
+            },
+            .Abandoned { error } => {
+                m.jobs[i].state = .Failed
+                m.jobs[i].tries -= 1
+                m.jobs[i].error = error.clone()
+                m.jobs[i].ended_at = now
+            },
+            .Interrupted => {
+                m.jobs[i].state = .Waiting
+                m.jobs[i].tries -= 1
+                m.jobs[i].run_at = now
+            },
+        }
+        return
+    }
+}
+
+/// Keeps jobs in this process, so they are gone when it stops. For tests, and for work that may get
+/// lost. There are no transactions, so `in_tx` changes nothing.
+pub layer spatter.Jobs.Memory: spatter.Jobs.Store, spatter.Jobs.Source needs { spatter.Jobs.Source } {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryJobs>> = std.sync.Shared.new_mutex<MemoryJobs>(MemoryJobs { last_id: 0, jobs: [], schedules: [] })
+
+    fn add(job: spatter.Jobs.New) -> () fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m => push_job(mut m, job.name, job.args, job.delay_ms) })
+    }
+    fn list(which: spatter.Jobs.Listed) -> Vec<Job> fails { spatter.Jobs.Error } {
+        let wanted: JobState = if which == .Failed { .Failed } else { .Finished }
+        std.sync.Shared.with_mutex(state, { m =>
+            let out: Vec<Job> = []
+            let i = m.jobs.len()
+            while i > 0 && out.len() < 1000 {
+                i -= 1
+                let j = m.jobs[i]
+                if j.state != wanted { continue }
+                out.push(Job {
+                    id: j.id, name: j.name.clone(), args: j.args.clone(), tries: j.tries, error: j.error.clone(),
+                    queued_at: spatter.internal.time_text(j.queued_at), ended_at: spatter.internal.time_text(j.ended_at),
+                })
+            }
+            out
+        })
+    }
+    fn retry(id: u64) -> bool fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m =>
+            let found = false
+            for i in 0..m.jobs.len() {
+                if m.jobs[i].id == id && m.jobs[i].state == .Failed {
+                    m.jobs[i].state = .Waiting
+                    m.jobs[i].tries = 0
+                    m.jobs[i].run_at = 0
+                    found = true
+                }
+            }
+            found
+        })
+    }
+    fn remove(id: u64) -> bool fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m =>
+            let before = m.jobs.len()
+            m.jobs.retain({ j => j.id != id || j.state == .Waiting || j.state == .Running })
+            m.jobs.len() < before
+        })
+    }
+
+    fn exists() -> bool { true }
+    fn take(names: Vec<str>, now: i64, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m => take_from(mut m, names, now, lease_ms, early) })
+    }
+    fn renew(id: u64, tries: u64, now: i64, lease_ms: i64) -> () fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m =>
+            for i in 0..m.jobs.len() {
+                if m.jobs[i].id == id && m.jobs[i].tries == tries && m.jobs[i].state == .Running { m.jobs[i].run_at = later(now, lease_ms) }
+            }
+        })
+    }
+    fn end(id: u64, tries: u64, now: i64, how: spatter.Jobs.Ended) -> () fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m => end_in(mut m, id, tries, now, how) })
+    }
+    fn waiting() -> Vec<str> fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { m =>
+            let out: Vec<str> = []
+            for j in m.jobs { if j.state == .Waiting && !out.contains(j.name) { out.push(j.name.clone()) } }
+            out
+        })
+    }
+    fn prune(name: str, now: i64, days: u64) -> () fails { spatter.Jobs.Error } {
+        let oldest = now - days.to_i64() * DAY_MS
+        std.sync.Shared.with_mutex(state, { mut m => m.jobs.retain({ j => j.state != .Finished || j.name != name || j.ended_at >= oldest }) })
+    }
+    fn due(name: str, cron: str, next: i64) -> i64 fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m =>
+            for s in m.schedules { if s.name == name && s.cron == cron { return s.due } }
+            m.schedules.retain({ s => s.name != name })
+            m.schedules.push(MemorySchedule { name: name.clone(), cron: cron.clone(), due: next })
+            next
+        })
+    }
+    fn advance(name: str, was: i64, next: i64, queue: bool) -> () fails { spatter.Jobs.Error } {
+        std.sync.Shared.with_mutex(state, { mut m =>
+            for i in 0..m.schedules.len() {
+                if m.schedules[i].name != name || m.schedules[i].due != was { continue }
+                m.schedules[i].due = next
+                if queue { push_job(mut m, name, "{}", 0) }
+                return
+            }
+        })
+    }
+}
+
+/// When to run a job, and in which transaction to queue it.
+pub struct spatter.internal.JobPlan { priv delay_ms: i64, priv tx: Option<u64> }
+
+pub fn spatter.internal.plan_now() -> spatter.internal.JobPlan { spatter.internal.JobPlan { delay_ms: 0, tx: .None } }
+
+pub fn spatter.internal.plan_after(plan: spatter.internal.JobPlan, delay: Delay) -> spatter.internal.JobPlan {
+    // A hundred years are as good as any longer time, and can't overflow.
+    let most: u64 = 36500
+    let seconds = std.num.min(delay.seconds, most * 86400) + std.num.min(delay.minutes, most * 1440) * 60
+        + std.num.min(delay.hours, most * 24) * 3600 + std.num.min(delay.days, most) * 86400
+    spatter.internal.JobPlan { delay_ms: (seconds * 1000).to_i64(), tx: plan.tx }
+}
+
+pub fn spatter.internal.plan_in_tx(plan: spatter.internal.JobPlan, tx: u64) -> spatter.internal.JobPlan {
+    spatter.internal.JobPlan { delay_ms: plan.delay_ms, tx: .Some(tx) }
+}
+
+/// One argument as a member of a JSON object.
+pub fn spatter.internal.put_arg<T: std.Json>(name: str, value: T) -> str { "${std.json.encode(name)}:${std.json.encode<T>(value)}" }
+
+/// The stored arguments don't fit the function any more.
+pub struct spatter.internal.BadArgument { pub name: str }
+
+pub fn spatter.internal.take_arg<T: std.Json>(args: str, name: str) -> T fails { spatter.internal.BadArgument } {
+    try { std.json.Cursor.new(std.bytes.of_str(args)).field(name)?.decode<T>()? } catch {
+        std.json.Bad { .. } => fail spatter.internal.BadArgument { name: name.clone() },
+    }
+}
+
+/// For an argument whose type has a rule that the stored value breaks.
+pub fn spatter.internal.broken_rule<T>(name: str) -> T fails { spatter.internal.BadArgument } {
+    fail spatter.internal.BadArgument { name: name.clone() }
+}
+
+pub fn spatter.internal.queue(name: str, plan: spatter.internal.JobPlan, args: Vec<str>) -> () needs { spatter.Jobs.Store } fails { spatter.Jobs.Error } {
+    spatter.Jobs.Store.add(spatter.Jobs.New { name: name.clone(), args: "{${std.text.join(args, ",")}}", delay_ms: plan.delay_ms, tx: plan.tx })?
+}
+
+pub fn spatter.internal.job_kind(name: str, tries: u64, keep_days: u64, cron: str, skip_missed: bool) -> spatter.Jobs.Kind {
+    spatter.Jobs.Kind { name: name.clone(), tries, keep_days, cron: cron.clone(), skip_missed }
+}
+
+pub fn spatter.internal.add_kinds(move beneath: Vec<spatter.Jobs.Kind>, move own: Vec<spatter.Jobs.Kind>) -> Vec<spatter.Jobs.Kind> {
+    for k in move own { beneath.push(k) }
+    beneath
+}
+
+pub fn spatter.internal.is_job(name: str, wanted: str) -> bool { name == wanted }
+
+pub fn spatter.internal.job_done() -> spatter.Jobs.Outcome { .Done }
+
+/// A failure as people read it: `MailFailed { reason: "no route" }`.
+pub fn spatter.internal.job_failed(name: str, fields: Vec<str>) -> spatter.Jobs.Outcome {
+    .Failed { error: if fields.is_empty() { name.clone() } else { "$name { ${std.text.join(fields, ", ")} }" } }
+}
+
+pub fn spatter.internal.show_field<T: std.Json>(name: str, value: T) -> str { "$name: ${std.json.encode<T>(value)}" }

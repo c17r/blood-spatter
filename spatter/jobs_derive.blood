@@ -1,0 +1,292 @@
+/// Compile-time half of `jobs.blood`: what [[spatter.Jobs]] generates.
+namespace spatter
+
+/// A job as its attributes describe it.
+priv struct JobOp { priv op: std.meta.OpSig, priv path: str, priv tries: u64, priv keep_days: u64, priv cron: str, priv skip_missed: bool }
+
+/// The whole number `key` of the attribute `by`, from 1 to `most`. `None` when it isn't there.
+priv fn number_of(attrs: Vec<std.meta.Attr>, by: std.meta.Def, op: str, key: str, example: str, most: i64) -> Option<u64> fails { std.meta.Refused } {
+    let found: Option<u64> = .None
+    for a in attrs {
+        if a.by.id != by.id { continue }
+        if a.args.len() != 1 || a.args[0].key != key { fail refuse_op(op, "write `$example`") }
+        let .Int { value } = a.args[0].value else { fail refuse_op(op, "write `$example`") }
+        if value < 1 || value > most { fail refuse_op(op, "`$key` has to be from 1 to $most") }
+        found = .Some(value.to_u64())
+    }
+    found
+}
+
+priv fn cron_problem(text: str) -> str {
+    let .Some(cron) = parse_cron(text) else {
+        return "`$text` isn't a schedule. It has five parts: minute, hour, day of the month, month, day of the week"
+    }
+    if next_time(cron, 0) is .None { "`$text` never happens" } else { "" }
+}
+
+priv fn is_unit(s: std.meta.Schema, ty: std.meta.Ty) -> bool { s.types[ty.id] is .Unit }
+
+priv fn job_ops(s: std.meta.Schema) -> Vec<JobOp> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "`spatter.Jobs` goes on a service" } }
+    let retry = std.meta.declared_use(s, "spatter.retry")?
+    let keep = std.meta.declared_use(s, "spatter.keep")?
+    let scheduled = std.meta.declared_use(s, "spatter.scheduled")?
+    let example = "@spatter.keep(days: 7)"
+    let keep_all = number_of(attrs, keep, "", "days", example, 36500)? ?? 0
+    for a in attrs {
+        if a.by.id == retry.id || a.by.id == scheduled.id { fail std.meta.Refused { field: "", reason: "`@spatter.retry` and `@spatter.scheduled` go on a function" } }
+    }
+    let out: Vec<JobOp> = []
+    for op in ops {
+        let name = op.sig.name
+        if !is_unit(s, op.sig.return_type) { fail refuse_op(name, "a job can't return anything, because nobody waits for it") }
+        for p in op.sig.params { if std.meta.is_inout(p.convention) { fail refuse_op(name, "a job can't have a `mut` parameter") } }
+        let job = JobOp {
+            op: op.clone(), path: "${info.path}.$name", cron: "", skip_missed: false,
+            tries: number_of(op.attrs, retry, name, "times", "@spatter.retry(times: 3)", 1000)? ?? 5,
+            keep_days: number_of(op.attrs, keep, name, "days", example, 36500)? ?? keep_all,
+        }
+        for a in op.attrs {
+            if a.by.id != scheduled.id { continue }
+            if job.cron != "" { fail refuse_op(name, "a job has one `@spatter.scheduled`") }
+            for arg in a.args {
+                match arg.key {
+                    "cron" => {
+                        let .Str { value } = arg.value else { fail refuse_op(name, "`cron` is a text: `cron: \"0 3 * * *\"`") }
+                        let problem = cron_problem(value)
+                        if problem != "" { fail refuse_op(name, problem) }
+                        job.cron = value.clone()
+                    },
+                    "if_missed" => match arg.value {
+                        .Variant { name: v } if v == "Run" => {},
+                        .Variant { name: v } if v == "Skip" => job.skip_missed = true,
+                        _ => fail refuse_op(name, "`if_missed` is `.Run` or `.Skip`"),
+                    },
+                    other => fail refuse_op(name, "`@spatter.scheduled` has no `$other`: it takes `cron` and `if_missed`"),
+                }
+            }
+            if job.cron == "" { fail refuse_op(name, "write `@spatter.scheduled(cron: \"0 3 * * *\")`") }
+            if op.sig.params.len() > 0 { fail refuse_op(name, "a job with a schedule can't have parameters, because nobody gives it any") }
+        }
+        out.push(job)
+    }
+    out
+}
+
+/// `call(..)?`
+priv fn or_fail(mut b: std.meta.Builder, call: std.meta.Expr) -> std.meta.Expr { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }) }
+
+/// The pattern for a failure with `fields`, and the texts that show those that can be shown.
+priv fn failure_fields(mut b: std.meta.Builder, s: std.meta.Schema, show: std.meta.Def, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, Vec<std.meta.Expr>) {
+    let pats: Vec<std.meta.PatField> = []
+    let texts: Vec<std.meta.Expr> = []
+    for f in fields {
+        let plain = s.types[f.ty.id] is .Str || s.types[f.ty.id] is .Bool || s.types[f.ty.id] is .Scalar { .. }
+        if f.private || !plain {
+            pats.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.wild_pat(mut b) })
+            continue
+        }
+        let name = "field_${b.exprs.len()}"
+        pats.push(std.meta.PatField { name: f.name.clone(), pat: bind(mut b, name) })
+        let label = std.meta.str_lit(mut b, f.name)
+        let value = std.meta.local(mut b, name)
+        texts.push(call(mut b, show, [f.ty], [label, value]))
+    }
+    (pats, texts)
+}
+
+/// Runs the job with what `args` holds, and turns every failure into a text.
+priv fn run_op(mut b: std.meta.Builder, s: std.meta.Schema, job: JobOp) -> std.meta.Expr fails { std.meta.Refused } {
+    let take = std.meta.declared_use(s, "spatter.internal.take_arg")?
+    let broken = std.meta.declared_use(s, "spatter.internal.broken_rule")?
+    let bad = std.meta.declared_use(s, "spatter.internal.BadArgument")?
+    let done = std.meta.declared_use(s, "spatter.internal.job_done")?
+    let failed = std.meta.declared_use(s, "spatter.internal.job_failed")?
+    let show = std.meta.declared_use(s, "spatter.internal.show_field")?
+
+    let sig = job.op.sig
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..sig.params.len() {
+        let value = std.meta.local(mut b, "arg_$i")
+        args.push(if std.meta.is_read(sig.params[i].convention) { std.meta.read_arg(value) } else { std.meta.CallArg { convention: .Move, value } })
+    }
+    let started = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args })
+    if !sig.fails.is_empty() { started = or_fail(mut b, started) }
+    let result = call(mut b, done, [], [])
+    let body = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts: [started], has_tail: true, tail: result })
+    let i = sig.params.len()
+    while i > 0 {
+        i -= 1
+        let p = sig.params[i]
+        let stored = std.meta.param(mut b, 1u32)
+        let name = std.meta.str_lit(mut b, p.name)
+        let value = match p.refined {
+            .None => { let taken = call(mut b, take, [p.ty], [stored, name]); or_fail(mut b, taken) },
+            .Some(r) => {
+                let std.meta.TyNode.Named { def, .. } = s.types[p.ty.id] else { fail refuse_op(sig.name, "`${p.name}` has a type spatter can't store") }
+                let taken = call(mut b, take, [r.base], [stored, name])
+                let read = or_fail(mut b, taken)
+                let name2 = std.meta.str_lit(mut b, p.name)
+                let no = call(mut b, broken, [p.ty], [name2])
+                let refused = or_fail(mut b, no)
+                std.meta.refine_guard(mut b, "raw_$i", def, r, read, refused)
+            },
+        }
+        body = std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: p.ty, value, name: "arg_$i", body })
+    }
+
+    let arms: Vec<std.meta.MatchArm> = []
+    if sig.params.len() > 0 {
+        let bound = bind(mut b, "bad")
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: bad, fields: [std.meta.PatField { name: "name", pat: bound }] })
+        let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        let label = std.meta.str_lit(mut b, "argument")
+        let which = std.meta.local(mut b, "bad")
+        let text = call(mut b, show, [str_ty], [label, which])
+        let texts = list(mut b, [text])
+        let title = std.meta.str_lit(mut b, "The function has changed since the job was queued")
+        let outcome = call(mut b, failed, [], [title, texts])
+        arms.push(std.meta.arm(mut b, pat, outcome))
+    }
+    for f in sig.fails {
+        let info = std.meta.def_info(s, f)
+        match info.shape {
+            .Struct { fields, .. } => {
+                let (pats, texts) = failure_fields(mut b, s, show, fields)
+                let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: f, fields: pats })
+                let title = std.meta.str_lit(mut b, info.name)
+                let all = list(mut b, texts)
+                let outcome = call(mut b, failed, [], [title, all])
+                arms.push(std.meta.arm(mut b, pat, outcome))
+            },
+            .Enum { variants, .. } => for v in variants {
+                let (pats, texts) = failure_fields(mut b, s, show, v.fields)
+                let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: f, variant: v.name.clone(), fields: pats })
+                let title = std.meta.str_lit(mut b, "${info.name}.${v.name}")
+                let all = list(mut b, texts)
+                let outcome = call(mut b, failed, [], [title, all])
+                arms.push(std.meta.arm(mut b, pat, outcome))
+            },
+            _ => fail refuse_op(sig.name, "a job can only fail with a struct or an enum"),
+        }
+    }
+    if arms.is_empty() { body } else { std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms, pass_on: false }) }
+}
+
+priv fn param_named(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+/// Compile-time deriver for `@derive(spatter.Jobs)`.
+@budget(max_steps: 16000000)
+pub fn spatter.derive_jobs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { jobs_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn jobs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let jobs = job_ops(s)?
+    let me = std.meta.def_info(s, s.target).name
+    let store = std.meta.declared_use(s, "spatter.Jobs.Store")?
+    let handlers = std.meta.declared_use(s, "spatter.Jobs.Handlers")?
+    let now = std.meta.declared_use(s, "spatter.internal.plan_now")?
+    let after = std.meta.declared_use(s, "spatter.internal.plan_after")?
+    let in_tx = std.meta.declared_use(s, "spatter.internal.plan_in_tx")?
+    let put = std.meta.declared_use(s, "spatter.internal.put_arg")?
+    let queue = std.meta.declared_use(s, "spatter.internal.queue")?
+    let kind = std.meta.declared_use(s, "spatter.internal.job_kind")?
+    let add = std.meta.declared_use(s, "spatter.internal.add_kinds")?
+    let is_job = std.meta.declared_use(s, "spatter.internal.is_job")?
+
+    let b = std.meta.builder(s)
+    let plan_ty = named(mut b, std.meta.declared_use(s, "spatter.internal.JobPlan")?, [])
+    let delay_ty = named(mut b, std.meta.declared_use(s, "spatter.Delay")?, [])
+    let store_ty = named(mut b, store, [])
+    let handlers_ty = named(mut b, handlers, [])
+    let u64_ty = std.meta.u64_ty(mut b)
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let planned = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 1 })
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "$me.Queue", fields: [] },
+        std.meta.Item.Struct { name: "$me.Plan", fields: [std.meta.StructField { name: "plan", ty: plan_ty }] },
+    ]
+
+    // `after` and `in_tx`, on `Queue` and on what they give back.
+    for on_plan in [false, true] {
+        for (name, change, param, ty) in [("after", after, "delay", delay_ty), ("in_tx", in_tx, "tx", u64_ty)] {
+            let before = if on_plan { let p = std.meta.param(mut b, 0u32); std.meta.field_expr(mut b, p, "plan") } else { call(mut b, now, [], []) }
+            let given = std.meta.param(mut b, if on_plan { 1u32 } else { 0u32 })
+            let plan = call(mut b, change, [], [before, given])
+            let body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+                ty: std.meta.emitted_def(1), type_args: [], fields: [std.meta.FieldInit { name: "plan", value: plan }],
+            })
+            let params: Vec<std.meta.ParamSig> = if on_plan { [param_named("planned", planned)] } else { [] }
+            params.push(param_named(param, ty))
+            items.push(std.meta.Item.Fn {
+                name: "$me.${if on_plan { "Plan" } else { "Queue" }}.$name", params, return_type: planned, needs: [], overflow: .Default, body,
+            })
+        }
+    }
+
+    for on_plan in [false, true] {
+        for job in jobs {
+            let first: u32 = if on_plan { 1 } else { 0 }
+            let texts: Vec<std.meta.Expr> = []
+            let params: Vec<std.meta.ParamSig> = if on_plan { [param_named("planned", planned)] } else { [] }
+            for i in 0..job.op.sig.params.len() {
+                let p = job.op.sig.params[i]
+                let name = std.meta.str_lit(mut b, p.name)
+                let value = std.meta.param(mut b, first + i.to_u32())
+                let stored = match p.refined { .Some(r) => r.base, .None => p.ty }
+                texts.push(call(mut b, put, [stored], [name, value]))
+                params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: .Read, attrs: [], refined: p.refined.clone() })
+            }
+            let plan = if on_plan { let p = std.meta.param(mut b, 0u32); std.meta.field_expr(mut b, p, "plan") } else { call(mut b, now, [], []) }
+            let path = std.meta.str_lit(mut b, job.path)
+            let args = list(mut b, texts)
+            let queued = call(mut b, queue, [], [path, plan, args])
+            let body = or_fail(mut b, queued)
+            items.push(std.meta.Item.Fn {
+                name: "$me.${if on_plan { "Plan" } else { "Queue" }}.${job.op.sig.name}", params, return_type: unit_ty, needs: [store_ty], overflow: .Default, body,
+            })
+        }
+    }
+
+    let kinds: Vec<std.meta.Expr> = []
+    for job in jobs {
+        let path = std.meta.str_lit(mut b, job.path)
+        let tries = std.meta.u64_lit(mut b, job.tries)
+        let days = std.meta.u64_lit(mut b, job.keep_days)
+        let cron = std.meta.str_lit(mut b, job.cron)
+        let skip = std.meta.bool_lit(mut b, job.skip_missed)
+        kinds.push(call(mut b, kind, [], [path, tries, days, cron, skip]))
+    }
+    let beneath = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: handlers, type_args: [], has_member: true, member: "kinds", args: [] })
+    let own = list(mut b, kinds)
+    let all = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: add, type_args: [], has_member: false, member: "",
+        args: [std.meta.CallArg { convention: .Move, value: beneath }, std.meta.CallArg { convention: .Move, value: own }],
+    })
+
+    let name_p = std.meta.param(mut b, 0u32)
+    let args_p = std.meta.param(mut b, 1u32)
+    let answer = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: handlers, type_args: [], has_member: true, member: "run", args: [std.meta.read_arg(name_p), std.meta.read_arg(args_p)],
+    })
+    for job in jobs {
+        let asked = std.meta.param(mut b, 0u32)
+        let path = std.meta.str_lit(mut b, job.path)
+        let same = call(mut b, is_job, [], [asked, path])
+        let ran = run_op(mut b, s, job)?
+        answer = std.meta.if_expr(mut b, same, ran, answer)
+    }
+    let target = named(mut b, s.target, [])
+    items.push(std.meta.Item.Layer {
+        name: "$me.Jobs", params: [], needs: [target, handlers_ty, store_ty], target: .Some(handlers),
+        ops: [
+            std.meta.ImplFn { name: "kinds", overflow: .Default, body: all },
+            std.meta.ImplFn { name: "run", overflow: .Default, body: answer },
+        ],
+    })
+    std.meta.items(b, items)
+}

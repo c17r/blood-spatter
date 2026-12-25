@@ -107,15 +107,24 @@ priv fn connect(h: Handover, room: u64, move server: http.BoundServer, signals: 
 
 priv enum Ending { Stopped, Failed { error: std.sys.IoError }, Conflict { error: http.RouteConflict } }
 
+/// How [[serve]] runs background jobs. With 0 workers it doesn't.
+priv struct JobOptions { priv workers: u64 = 0, priv shutdown_ms: u64 = 0 }
+
 /// Serves the app on `server` with `workers` workers, until `signals` has one. `room` is the most
-/// connections it accepts.
-priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, room: u64, workers: u64) needs {
-    http.App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+/// connections it accepts. Background jobs run next to that, on threads of their own.
+priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, room: u64, workers: u64, jobs: JobOptions) needs {
+    http.App, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError, http.RouteConflict } {
     let h = Handover { requests: std.sync.Channel.new<Work>(0), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None) }
+    let jobs_here = open_room(spatter.Jobs.Handlers.kinds())
     let ending = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..workers { tasks.push_linear(fork { work(h) }) }
+        if jobs.workers > 0 {
+            tasks.push_linear(fork { look_after(jobs_here) })
+            for _ in 0..jobs.workers { tasks.push_linear(fork { work_jobs(jobs_here) }) }
+        }
         // Kept until the workers are done, or the scope would wait for them forever.
         let ending = try {
             connect(h, room, move server, signals)?
@@ -125,9 +134,11 @@ priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, roo
             other => Ending.Conflict { error: other },
         }
         close_handover(h)
+        close_room(jobs_here, jobs.shutdown_ms)
         for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
         ending
     }
+    leave_room(move jobs_here)
     let Handover { requests, answers } = move h
     requests.close_drain { move work =>
         let Work { job, req: _ } = move work

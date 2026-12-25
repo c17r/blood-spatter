@@ -66,7 +66,8 @@ priv fn visit(handle: http.ServerHandle, size: u64, ms: u64) -> Vec<str> needs {
 }
 
 priv fn answers_with(workers: u64, size: u64, ms: u64) -> Vec<str> needs {
-    http.App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+    http.App, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Term])?
     defer signals.close() ?? ()
@@ -75,14 +76,14 @@ priv fn answers_with(workers: u64, size: u64, ms: u64) -> Vec<str> needs {
     scope {
         let visitor = fork { visit(handle, size, ms) }
         // A failure shows in the answers.
-        serve(move server, signals, 100, workers) catch { _ => {} }
+        serve(move server, signals, 100, workers, JobOptions {}) catch { _ => {} }
         std.tasks.Task.join_ok(move visitor)
     }
 }
 
 test "requests are handled together, and each keeps its own caller" {
     provide {
-        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
         Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
     } {
         let answers = answers_with(3, 3, 5000)?
@@ -97,7 +98,7 @@ test "requests are handled together, and each keeps its own caller" {
 
 test "with one worker, requests wait for each other" {
     provide {
-        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
         Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
     } {
         // The first to arrive would wait for a second one until it gives up.

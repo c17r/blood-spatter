@@ -1,0 +1,237 @@
+/// Running background jobs, inside the app and next to the requests.
+///
+/// Covers [[spatter.Jobs.run_all]].
+namespace spatter
+
+priv const DAY_MS: i64 = 86400000
+
+/// How long a worker that takes a job has it for itself. While it works it asks for more, so only a
+/// job whose app is gone gets to the end of this, and starts again.
+priv const LEASE_MS: i64 = 60000
+
+/// How long a worker without a job waits before it looks again.
+priv const LOOK_NS: u64 = 500000000
+
+/// How late a scheduled job may start before the time counts as missed.
+priv const LATE_MS: i64 = 60000
+
+/// How long to wait after try number `tries` failed.
+priv fn wait_after(tries: u64) -> i64 {
+    match tries { 0 | 1 => 10000, 2 => 60000, 3 => 600000, _ => 3600000 }
+}
+
+priv fn wait_words(ms: i64) -> str {
+    if ms < 60000 { "${ms / 1000} seconds" } else if ms == 60000 { "a minute" } else if ms < 3600000 { "${ms / 60000} minutes" } else { "an hour" }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+priv fn kind_named(kinds: Vec<spatter.Jobs.Kind>, name: str) -> Option<spatter.Jobs.Kind> { kinds.find({ k => k.name == name }) }
+
+/// Runs a job that was taken, and says how it ended.
+priv fn attempt(kinds: Vec<spatter.Jobs.Kind>, job: spatter.Jobs.Taken) -> spatter.Jobs.Ended needs { spatter.Jobs.Handlers } {
+    let .Some(kind) = kind_named(kinds, job.name) else { return .GivenUp { error: "This app doesn't have the job." } }
+    if job.interrupted && job.tries > kind.tries { return .Abandoned { error: "The app stopped while the job ran." } }
+    match spatter.Jobs.Handlers.run(job.name, job.args) {
+        .Done => .Done { keep: kind.keep_days > 0 },
+        .Failed { error } => if job.tries < kind.tries { .Again { error, delay_ms: wait_after(job.tries) } } else { .GivenUp { error } },
+        .Unknown => .GivenUp { error: "This app doesn't have the job." },
+    }
+}
+
+/// [[attempt]], with a line in the log. What the job itself logs carries the same ID.
+priv fn attempt_and_log(kinds: Vec<spatter.Jobs.Kind>, job: spatter.Jobs.Taken) -> spatter.Jobs.Ended needs { spatter.Jobs.Handlers, std.Log } {
+    let span = std.Log.span_at(.Info, "spatter", .None, "job")
+    let start = std.perf.now_ns()
+    let ended = attempt(kinds, job)
+    let ms = (std.perf.now_ns() - start).to_f64() / 1000000.0
+    // An abandoned job was taken once more only to give it up, which isn't a try.
+    let tries = match ended { .Abandoned { .. } => job.tries - 1, _ => job.tries }
+    let fields: Vec<std.log.Field> = [.Uint("id", job.id), .Uint("try", tries), .Float("ms", ms)]
+    match ended {
+        .Done { .. } => std.Log.log(.Info, "spatter", "job ${job.name}", fields),
+        .Again { error, delay_ms } => {
+            fields.push(.Str("error", error))
+            std.Log.log(.Warn, "spatter", "job ${job.name} failed, next try in ${wait_words(delay_ms)}", fields)
+        },
+        .GivenUp { error } | .Abandoned { error } => {
+            fields.push(.Str("error", error))
+            std.Log.log(.Error, "spatter", "job ${job.name} failed and was given up", fields)
+        },
+        .Interrupted => {},
+    }
+    span.end()
+    ended
+}
+
+/// Most jobs [[spatter.Jobs.run_all]] runs, in case one queues itself.
+priv const MOST_AT_ONCE: u64 = 10000
+
+/// Runs every waiting job now, one after the other, and those they queue. Doesn't wait for delays or
+/// between tries, so afterwards each job has finished or is in [[spatter.Jobs.failed]]. Answers how
+/// many tries it took. For tests, where nothing else runs jobs.
+pub fn spatter.Jobs.run_all() -> u64 needs { spatter.Jobs.Source, spatter.Jobs.Handlers } fails { spatter.Jobs.Error } {
+    let kinds = spatter.Jobs.Handlers.kinds()
+    let names = [k.name.clone() for k in kinds]
+    let count: u64 = 0
+    while spatter.Jobs.Source.take(names, 1, LEASE_MS, true)? is .Some(job) {
+        if count == MOST_AT_ONCE { fail spatter.Jobs.Error { message: "stopped after $MOST_AT_ONCE jobs. Does one queue itself?" } }
+        count += 1
+        spatter.Jobs.Source.end(job.id, job.tries, 1, attempt(kinds, job))?
+    }
+    for name in spatter.Jobs.Source.waiting()? { fail spatter.Jobs.Error { message: missing_layer(name) } }
+    count
+}
+
+/// Says that nobody runs `name`, a function of a service.
+priv fn missing_layer(name: str) -> str {
+    let parts = name.split(".")
+    let service = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { name.clone() }
+    "$name is waiting, but the app doesn't have that job. Is `$service.Jobs` in `provide`?"
+}
+
+/// What the workers of one app share.
+priv struct JobRoom {
+    priv kinds: Vec<spatter.Jobs.Kind>,
+    /// Set when the app stops: no new jobs.
+    priv closing: std.sync.WaitFlag,
+    /// Set when no job runs any more, or nobody waits for them.
+    priv closed: std.sync.WaitFlag,
+    /// The jobs being run, by ID and try.
+    priv running: std.sync.Mutex<Vec<(u64, u64)>>,
+    /// Held by the worker that looks for a job, so that they don't all go for the same one.
+    priv looking: std.sync.Mutex<bool>,
+}
+
+priv fn open_room(kinds: Vec<spatter.Jobs.Kind>) -> JobRoom {
+    JobRoom {
+        kinds: kinds.clone(), closing: std.sync.WaitFlag.new(), closed: std.sync.WaitFlag.new(),
+        running: std.sync.Mutex.new<Vec<(u64, u64)>>([]), looking: std.sync.Mutex.new<bool>(false),
+    }
+}
+
+priv fn leave_room(move room: JobRoom) {
+    let JobRoom { kinds: _, closing, closed, running, looking } = move room
+    let _ = std.sync.Mutex.into_inner(move running)
+    let _ = std.sync.Mutex.into_inner(move looking)
+    closing.close()
+    closed.close()
+}
+
+priv fn store_trouble(what: str, e: spatter.Jobs.Error) needs { std.Log } {
+    std.Log.log(.Error, "spatter", "could not $what", [.Str("error", e.message)])
+}
+
+/// Takes the next job that is due, and notes that it runs.
+priv fn next_job(room: JobRoom, names: Vec<str>) -> Option<spatter.Jobs.Taken> needs { spatter.Jobs.Source, std.sys.Clock, std.Log } {
+    room.looking.with { _ =>
+        if room.closing.is_set() { return .None }
+        let found = try { spatter.Jobs.Source.take(names, now_ms(), LEASE_MS, false)? } catch {
+            e => { store_trouble("look for jobs", e); .None },
+        }
+        if found is .Some(job) { room.running.with { mut r => r.push((job.id, job.tries)) } }
+        found
+    }
+}
+
+/// Stores how a job ended. When that fails for good, the job runs again after its lease.
+priv fn settle(id: u64, tries: u64, how: spatter.Jobs.Ended) needs { spatter.Jobs.Source, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    for i in 1..4 {
+        try { return spatter.Jobs.Source.end(id, tries, now_ms(), how)? } catch {
+            e => store_trouble("store how a job ended", e),
+        }
+        if i < 3 { std.tasks.sleep(std.time.millis(1000)) ?? () }
+    }
+}
+
+/// What one worker does until the app stops.
+priv fn work_jobs(room: JobRoom) needs { spatter.Jobs.Source, spatter.Jobs.Handlers, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let names = [k.name.clone() for k in room.kinds]
+    while !room.closing.is_set() {
+        match next_job(room, names) {
+            .Some(job) => {
+                settle(job.id, job.tries, attempt_and_log(room.kinds, job))
+                room.running.with { mut r => r.retain({ one => one.0 != job.id }) }
+            },
+            .None => { let _ = room.closing.wait_timeout(LOOK_NS) },
+        }
+    }
+}
+
+priv struct Timetable { priv kind: spatter.Jobs.Kind, priv cron: Cron, priv due: i64 }
+
+/// Queues what is due by the clock.
+priv fn keep_time(mut tables: Vec<Timetable>) needs { spatter.Jobs.Source, std.sys.Clock, std.Log } {
+    for i in 0..tables.len() {
+        let now = now_ms()
+        let name = tables[i].kind.name.clone()
+        let cron = tables[i].kind.cron.clone()
+        let next = next_time(tables[i].cron, now) ?? std.i64.MAX
+        try {
+            // Not looked up yet, or the store didn't answer.
+            if tables[i].due == 0 { tables[i].due = spatter.Jobs.Source.due(name, cron, next)? }
+            if tables[i].due > now { continue }
+            let was = tables[i].due
+            tables[i].due = 0
+            spatter.Jobs.Source.advance(name, was, next, !(tables[i].kind.skip_missed && now - was > LATE_MS))?
+        } catch { e => store_trouble("keep the schedule of $name", e) }
+    }
+}
+
+/// Renews the leases of running jobs, keeps schedules, and deletes what was kept long enough.
+priv fn look_after(room: JobRoom) needs { spatter.Jobs.Source, std.sys.Clock, std.Log } {
+    let tables: Vec<Timetable> = []
+    for k in room.kinds {
+        // Whether it makes sense was checked when the app was built.
+        let .Some(cron) = parse_cron(k.cron) else { continue }
+        tables.push(Timetable { kind: k.clone(), cron, due: 0 })
+    }
+    let told: Vec<str> = []
+    let seconds: u64 = 0
+    loop {
+        if !room.closing.is_set() { keep_time(mut tables) }
+        if seconds % 15 == 14 {
+            for (id, tries) in room.running.with({ r => r.clone() }) {
+                spatter.Jobs.Source.renew(id, tries, now_ms(), LEASE_MS) catch { e => store_trouble("hold on to a job", e) }
+            }
+        }
+        if seconds % 60 == 0 {
+            try {
+                for name in spatter.Jobs.Source.waiting()? {
+                    if kind_named(room.kinds, name) is .Some(_) || told.contains(name) { continue }
+                    std.Log.log(.Warn, "spatter", missing_layer(name), [])
+                    told.push(name.clone())
+                }
+            } catch { e => store_trouble("look for jobs", e) }
+        }
+        if seconds % 3600 == 0 {
+            for k in room.kinds {
+                spatter.Jobs.Source.prune(k.name, now_ms(), k.keep_days) catch { e => store_trouble("delete old jobs", e) }
+            }
+        }
+        if room.closed.wait_timeout(1000000000) { return }
+        seconds += 1
+    }
+}
+
+/// Waits for running jobs, for up to `shutdown_ms`. Then puts them back and ends the process,
+/// because a job can't be stopped any other way.
+priv fn close_room(room: JobRoom, shutdown_ms: u64) needs { spatter.Jobs.Source, std.sys.Clock, std.sys.Process, std.Log, std.tasks.Tasks } {
+    room.closing.notify_all()
+    let start = std.perf.now_ns()
+    loop {
+        // Whoever looks for a job now sees that the app stops, so no job is missed here.
+        let _ = room.looking.with { _ => true }
+        let left = room.running.with { r => r.clone() }
+        if left.is_empty() { break }
+        if (std.perf.now_ns() - start) / 1000000 >= shutdown_ms {
+            for (id, tries) in left {
+                spatter.Jobs.Source.end(id, tries, now_ms(), .Interrupted) catch { e => store_trouble("put back a job", e) }
+            }
+            std.Log.log(.Warn, "spatter", "stopped while jobs were running. They start over next time", [.Uint("jobs", left.len())])
+            std.sys.Process.exit(0)
+        }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    room.closed.notify_all()
+}

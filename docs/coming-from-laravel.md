@@ -2,7 +2,7 @@
 
 This guide says what you know from Laravel is called here, and where spatter differs. Coming from Laravel Rust? There is [a guide for that](coming-from-laravel-rust.md) too.
 
-Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing like Blade, queues, mail, the scheduler, cache or sessions. Pages, sessions and background jobs are planned for version 2.
+Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing like Blade, mail, cache or sessions. Pages and sessions are planned for version 2.
 
 | Laravel | Spatter |
 |---|---|
@@ -28,6 +28,12 @@ Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing li
 | `APP_KEY` | `AUTH__SECRET` |
 | Migrations | `sql.Migration`, run when the app starts |
 | Eloquent | SQL, with rows as structs |
+| A job class and `SendWelcome::dispatch($name)` | a function of a service with `@derive(spatter.Jobs)`, and `Emails.Queue.welcome(name)` |
+| `->delay(now()->addMinutes(10))` | `Emails.Queue.after(minutes: 10)` |
+| `$tries` | `@spatter.retry(times: 3)` |
+| `Schedule::job(..)->cron(..)` | `@spatter.scheduled(cron: "..")` |
+| `queue:work` and `schedule:run` | nothing to run, because jobs run inside the app |
+| `queue:failed` and `queue:retry` | `spatter.Jobs.failed()` and `spatter.Jobs.retry(id)` |
 | `Log::info(..)` | `std.Log.log(.Info, ..)` |
 | `$this->getJson('/todos')` | `http.call(.Get, "/todos")` |
 | `$this->actingAs($user)` | `spatter.Auth.sign_in("ada", [])` in a test |

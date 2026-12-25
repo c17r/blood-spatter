@@ -16,11 +16,13 @@ priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
 }
 
 /// Reads [[Settings]] and serves the provided `http.App` until Ctrl-C or a termination signal, then
-/// lets open requests finish for up to `server.shutdown_ms`.
+/// lets open requests finish for up to `server.shutdown_ms`. Background jobs run at the same time, and
+/// then get as long to finish.
 ///
 /// Bad settings and a port already in use are explained on stderr before it fails.
 pub fn run() needs {
-    http.App, AppState, ConsoleControl, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+    http.App, AppState, ConsoleControl, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict } {
     let all = try { snapshot()? } catch { e => fail refuse("$e") }
     let settings = try { all.decode<Settings>()? } catch { e => fail refuse("$e") }
@@ -83,11 +85,21 @@ pub fn run() needs {
     let room = serving.max_conns
     let (server, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr, port: settings.port }, move serving)
     defer handle.release()
+    let threads = http.WorkerPool.max_workers()
+    // Jobs may have half of the threads, and one more looks after them.
+    // An app that keeps jobs but has none of its own forgot a layer. The workers then say so.
+    let has_jobs = settings.job_workers > 0 && spatter.Jobs.Source.exists()
+    let most_jobs = std.num.max(threads / 2, 1)
+    let job_workers = if has_jobs { std.num.min(settings.job_workers, most_jobs) } else { 0 }
+    if has_jobs && settings.job_workers > most_jobs {
+        std.Log.log(.Warn, "spatter", "jobs.workers is ${settings.job_workers}, but this machine allows $most_jobs, so $most_jobs jobs run at a time")
+    }
+    let taken = if has_jobs { job_workers + 1 } else { 0 }
+    let most = if threads > taken { threads - taken } else { 1 }
     let workers = settings.workers ?? std.num.max(8, 4 * std.tasks.Tasks.width())
-    let most = http.WorkerPool.max_workers()
     if workers > most {
         std.Log.log(.Warn, "spatter", "server.workers is $workers, but this machine allows $most, so $most requests are handled at a time")
     }
-    serve(move server, signals, room, std.num.min(workers, most))?
+    serve(move server, signals, room, std.num.min(workers, most), JobOptions { workers: job_workers, shutdown_ms: settings.shutdown_ms })?
     std.Log.log(.Info, "spatter", "stopped")
 }

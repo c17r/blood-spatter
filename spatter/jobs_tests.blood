@@ -1,0 +1,193 @@
+namespace spatter
+
+pub struct MailFailed { pub reason: str, pub sender: std.Redacted<str> = std.Redacted.new<str>("me") }
+pub enum PrintFailed { Jammed, NoPaper { tray: u64 } }
+pub type PersonName = str where self.len() > 0 && self.len() <= 20
+
+@derive(spatter.Jobs)
+@spatter.keep(days: 3)
+pub service Letters {
+    fn welcome(name: str) -> () fails { MailFailed }
+    @spatter.retry(times: 2)
+    fn print(name: PersonName, pages: Vec<u64>) -> () fails { MailFailed, PrintFailed }
+    @spatter.scheduled(cron: "0 3 * * *", if_missed: .Skip)
+    @spatter.keep(days: 1)
+    fn tidy() -> ()
+}
+
+priv layer Letters.Test: Letters {
+    fn welcome(name: str) -> () fails { MailFailed } { if name == "nobody" { fail MailFailed { reason: "no such \"address\"" } } }
+    fn print(name: PersonName, pages: Vec<u64>) -> () fails { MailFailed, PrintFailed } {
+        if pages.is_empty() { fail PrintFailed.Jammed }
+        if pages == [13] { fail PrintFailed.NoPaper { tray: 2 } }
+    }
+    fn tidy() -> () {}
+}
+
+/// Queues a letter from inside a job.
+@derive(spatter.Jobs)
+priv service Chain { fn next(left: u64) -> () fails { spatter.Jobs.Error } }
+
+priv layer Chain.Test: Chain needs { spatter.Jobs.Store } {
+    fn next(left: u64) -> () fails { spatter.Jobs.Error } { if left > 0 { Chain.Queue.next(left - 1)? } }
+}
+
+test "jobs wait until they are run, with their arguments" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        Letters.Queue.welcome("Ada")?
+        Letters.Queue.after(minutes: 10).print(PersonName("Bo \"B\""), [1, 2])?
+        Letters.Queue.tidy()?
+        assert spatter.Jobs.finished()?.is_empty()
+        assert spatter.Jobs.run_all()? == 3
+        assert spatter.Jobs.run_all()? == 0
+        assert spatter.Jobs.failed()?.is_empty()
+        let done = spatter.Jobs.finished()?
+        assert [d.name.clone() for d in done] == ["spatter.Letters.tidy", "spatter.Letters.print", "spatter.Letters.welcome"]
+        assert [d.args.clone() for d in done] == ["{}", "{\"name\":\"Bo \\\"B\\\"\",\"pages\":[1,2]}", "{\"name\":\"Ada\"}"]
+        assert done[0].tries == 1 && done[0].error == ""
+    }
+}
+
+test "a job that keeps failing is given up, and can be tried again" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        Letters.Queue.welcome("nobody")?
+        Letters.Queue.print(PersonName("Bo"), [13])?
+        Letters.Queue.print(PersonName("Cy"), [])?
+        assert spatter.Jobs.run_all()? == 9
+        let failed = spatter.Jobs.failed()?
+        assert [f.error.clone() for f in failed] == [
+            "PrintFailed.Jammed", "PrintFailed.NoPaper { tray: 2 }", "MailFailed { reason: \"no such \\\"address\\\"\" }",
+        ]
+        assert [f.tries for f in failed] == [2, 2, 5]
+
+        spatter.Jobs.remove(failed[0].id)?
+        spatter.Jobs.retry(failed[1].id)?
+        assert spatter.Jobs.failed()?.len() == 1
+        let again: Option<()> = try spatter.Jobs.retry(failed[1].id)
+        assert again is .None
+        assert spatter.Jobs.run_all()? == 2
+        assert [f.id for f in spatter.Jobs.failed()?] == [failed[1].id, failed[2].id]
+    }
+}
+
+test "jobs can queue jobs" {
+    provide { spatter.Jobs.Memory, Chain.Test, Chain.Jobs, Letters.Test, Letters.Jobs, spatter.Base } {
+        Chain.Queue.next(3)?
+        Letters.Queue.tidy()?
+        assert spatter.Jobs.run_all()? == 5
+        assert spatter.Jobs.finished()?.len() == 1
+    }
+}
+
+test "a job whose layer is missing doesn't go unnoticed" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        Chain.Queue.next(0)?
+        let said = try { let _ = spatter.Jobs.run_all()?; "" } catch { e => e.message.clone() }
+        assert said == "spatter.Chain.next is waiting, but the app doesn't have that job. Is `Chain.Jobs` in `provide`?"
+    }
+}
+
+test "arguments that no longer fit are a failure, not a crash" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        for args in ["{}", "{\"name\":\"\",\"pages\":[]}", "nonsense"] {
+            spatter.Jobs.Store.add(spatter.Jobs.New { name: "spatter.Letters.print", args: args.clone(), delay_ms: 0, tx: .None })?
+        }
+        let _ = spatter.Jobs.run_all()?
+        for f in spatter.Jobs.failed()? { assert f.error == "The function has changed since the job was queued { argument: \"name\" }" }
+        assert spatter.Jobs.failed()?.len() == 3
+    }
+}
+
+test "a job that keeps crashing the app is given up" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        Letters.Queue.print(PersonName("Bo"), [1])?
+        // The app stops twice while the job runs, and its time as a runner is over at once.
+        for _ in 0..2 { let _ = spatter.Jobs.Source.take(["spatter.Letters.print"], 1, 0, true)? }
+        assert spatter.Jobs.run_all()? == 1
+        let failed = spatter.Jobs.failed()?
+        assert failed.len() == 1 && failed[0].tries == 2 && failed[0].error == "The app stopped while the job ran."
+    }
+}
+
+test "attributes say how a job is treated" {
+    provide { spatter.Jobs.Memory, Letters.Test, Letters.Jobs, spatter.Base } {
+        let kinds = spatter.Jobs.Handlers.kinds()
+        assert [k.tries for k in kinds] == [5, 2, 5]
+        assert [k.keep_days for k in kinds] == [3, 3, 1]
+        assert [k.cron.clone() for k in kinds] == ["", "", "0 3 * * *"]
+        assert [k.skip_missed for k in kinds] == [false, false, true]
+    }
+}
+
+priv fn after(cron: str, from: str) -> str {
+    let .Some(c) = parse_cron(cron) else { return "bad" }
+    let now = std.time.parse_rfc3339(from) catch { _ => return "bad time" }
+    match next_time(c, now.ns / 1000000) { .Some(ms) => std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 }), .None => "never" }
+}
+
+test "schedules" {
+    let now = "2026-12-24T18:30:20Z"
+    assert after("0 3 * * *", now) == "2026-12-25T03:00:00Z"
+    assert after("30 18 * * *", now) == "2026-12-25T18:30:00Z"
+    assert after("*/20 * * * *", now) == "2026-12-24T18:40:00Z"
+    assert after("0 9-17/4 * * MON-FRI", now) == "2026-12-25T09:00:00Z"
+    assert after("0 0 1 jan 7", now) == "2027-01-01T00:00:00Z"
+    assert after("0 0 * * 7", now) == "2026-12-27T00:00:00Z"
+    assert after("0 0 29 2 *", now) == "2028-02-29T00:00:00Z"
+    assert after("0 0 30 2 *", now) == "never"
+    for bad in ["", "* * * *", "60 * * * *", "* * 0 * *", "5-1 * * * *", "*/0 * * * *", "1,,2 * * * *", "* * * * FOO", "-1 * * * *", "* * * * * *"] {
+        assert after(bad, now) == "bad"
+    }
+}
+
+/// How many run at once.
+priv service Gauge {
+    fn enter() -> ()
+    fn leave() -> ()
+    fn now_and_most() -> (u64, u64)
+}
+
+priv struct Count { priv now: u64, priv most: u64 }
+
+priv layer Gauge.Real: Gauge {
+    let count: std.sync.Mutex<Count> = std.sync.Mutex.new<Count>(Count { now: 0, most: 0 })
+    fn enter() -> () { count.with { mut m => m.now += 1; if m.now > m.most { m.most = m.now } } }
+    fn leave() -> () { count.with { mut m => m.now -= 1 } }
+    fn now_and_most() -> (u64, u64) { count.with { m => (m.now, m.most) } }
+}
+
+@derive(spatter.Jobs)
+priv service Slow { fn nap(ms: u64) -> () }
+
+priv layer Slow.Real: Slow needs { Gauge, std.tasks.Tasks } {
+    fn nap(ms: u64) -> () {
+        Gauge.enter()
+        std.tasks.sleep(std.time.millis(ms.to_i64())) ?? ()
+        Gauge.leave()
+    }
+}
+
+/// Three jobs for now and one for later, with an app that stops as soon as they have started.
+priv fn work_with(workers: u64) -> ((u64, u64), Vec<str>) needs {
+    Gauge, spatter.Jobs.Store, spatter.Jobs.Source, spatter.Jobs.Handlers, std.sys.Clock, std.sys.Process, std.Log, std.tasks.Tasks
+} fails { spatter.Jobs.Error } {
+    for _ in 0..3 { Slow.Queue.nap(400)? }
+    Slow.Queue.after(hours: 1).nap(0)?
+    let room = open_room(spatter.Jobs.Handlers.kinds())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { look_after(room) })
+        for _ in 0..workers { tasks.push_linear(fork { work_jobs(room) }) }
+        std.tasks.sleep(std.time.millis(150)) ?? ()
+        close_room(room, 60000)
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+    }
+    leave_room(move room)
+    (Gauge.now_and_most(), spatter.Jobs.Source.waiting()?)
+}
+
+test "workers run jobs side by side, and finish them before the app stops" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks, spatter.Jobs.Memory, Gauge.Real, Slow.Real, Slow.Jobs, spatter.Base } {
+        assert work_with(3)? == ((0, 3), ["spatter.Slow.nap"])
+    }
+}

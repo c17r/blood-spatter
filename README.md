@@ -15,6 +15,7 @@ spatter dev                   # runs it, and restarts it whenever you save a fil
 - [Coming from ASP.NET](docs/coming-from-aspnet.md): what you know, and what it is called here
 - [Coming from Laravel](docs/coming-from-laravel.md), in PHP, and [from Laravel Rust](docs/coming-from-laravel-rust.md)
 - [Database](docs/database.md): tables, queries, transactions and PostgreSQL
+- [Background jobs](docs/jobs.md): work after the response, again when it fails, or on a schedule
 - [Running in production](docs/production.md): Docker, HTTPS, restarts and backups
 - [Reference](spatter/README.md): every feature and setting
 
@@ -23,6 +24,7 @@ spatter dev                   # runs it, and restarts it whenever you save a fil
 | Folder | What is in it |
 |---|---|
 | `spatter/` | The framework |
+| `spatter-sql/` | What spatter keeps in a database, for apps that have one |
 | `cli/` | The `spatter` command |
 | `starters/` | The apps that `spatter new` creates, and the files they share. Run `cli/embed.sh` after changing one |
 | `examples/` | A small app without a database |

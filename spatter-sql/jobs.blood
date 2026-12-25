@@ -1,0 +1,144 @@
+/// Background jobs in the app's own database.
+///
+/// Covers [[Jobs]].
+namespace spatter.sql
+
+/// Keeps jobs in the database behind `sql.Db`, in the tables `spatter_jobs` and `spatter_schedules`,
+/// which it makes when they aren't there. Works with SQLite and PostgreSQL. Several copies of an app
+/// can share the database: each job goes to one of them.
+///
+/// All times are the database's own, so that the copies agree on them.
+pub layer Jobs: spatter.Jobs.Store, spatter.Jobs.Source needs { sql.Db, spatter.Jobs.Source } fails { sql.Error } {
+    let made: bool = make_tables()?
+
+    fn add(job: spatter.Jobs.New) -> () fails { spatter.Jobs.Error } {
+        try { insert(job.name, job.args, job.delay_ms, job.tx)? } catch { e => fail trouble(e) }
+    }
+    fn list(which: spatter.Jobs.Listed) -> Vec<spatter.Job> fails { spatter.Jobs.Error } {
+        let state = if which == .Failed { "failed" } else { "finished" }
+        let rows = try {
+            sql"SELECT id, name, args, tries, error, queued_at, ended_at FROM spatter_jobs WHERE state = $state ORDER BY ended_at DESC, id DESC LIMIT 1000".query_as<Row>()?
+        } catch { e => fail trouble(e) }
+        [spatter.Job {
+            id: r.id, name: r.name.clone(), args: r.args.clone(), tries: r.tries, error: r.error.clone(),
+            queued_at: spatter.internal.time_text(r.queued_at), ended_at: spatter.internal.time_text(r.ended_at),
+        } for r in rows]
+    }
+    fn retry(id: u64) -> bool fails { spatter.Jobs.Error } {
+        try {
+            sql"UPDATE spatter_jobs SET state = 'waiting', tries = 0, run_at = 0 WHERE id = $id AND state = 'failed'".exec()? > 0
+        } catch { e => fail trouble(e) }
+    }
+    fn remove(id: u64) -> bool fails { spatter.Jobs.Error } {
+        try { sql"DELETE FROM spatter_jobs WHERE id = $id AND state IN ('failed', 'finished')".exec()? > 0 } catch { e => fail trouble(e) }
+    }
+
+    fn exists() -> bool { true }
+    fn take(names: Vec<str>, now: i64, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> fails { spatter.Jobs.Error } {
+        try { take_next(names, lease_ms, early)? } catch { e => fail trouble(e) }
+    }
+    fn renew(id: u64, tries: u64, now: i64, lease_ms: i64) -> () fails { spatter.Jobs.Error } {
+        try {
+            let _ = sql"UPDATE spatter_jobs SET run_at = ${clock()} + $lease_ms WHERE id = $id AND tries = $tries AND state = 'running'".exec()?
+        } catch { e => fail trouble(e) }
+    }
+    fn end(id: u64, tries: u64, now: i64, how: spatter.Jobs.Ended) -> () fails { spatter.Jobs.Error } {
+        try { let _ = ending(id, tries, how).exec()? } catch { e => fail trouble(e) }
+    }
+    fn waiting() -> Vec<str> fails { spatter.Jobs.Error } {
+        try { sql.column<str>(sql"SELECT DISTINCT name FROM spatter_jobs WHERE state = 'waiting'")? } catch { e => fail trouble(e) }
+    }
+    fn prune(name: str, now: i64, days: u64) -> () fails { spatter.Jobs.Error } {
+        let age = days.to_i64() * 86400000
+        try {
+            let _ = sql"DELETE FROM spatter_jobs WHERE state = 'finished' AND name = $name AND ended_at < ${clock()} - $age".exec()?
+        } catch { e => fail trouble(e) }
+    }
+    fn due(name: str, cron: str, next: i64) -> i64 fails { spatter.Jobs.Error } {
+        try {
+            // Changes nothing when the schedule is there and still the same.
+            let _ = sql"INSERT INTO spatter_schedules(name, cron, due) VALUES($name, $cron, $next) ON CONFLICT(name) DO UPDATE SET cron = excluded.cron, due = excluded.due WHERE spatter_schedules.cron <> excluded.cron".exec()?
+            sql"SELECT due FROM spatter_schedules WHERE name = $name".scalar<i64>()?
+        } catch { e => fail trouble(e) }
+    }
+    fn advance(name: str, was: i64, next: i64, queue: bool) -> () fails { spatter.Jobs.Error } {
+        try {
+            sql.tx_write({ tx =>
+                let first = tx.exec(sql"UPDATE spatter_schedules SET due = $next WHERE name = $name AND due = $was")? > 0
+                if first && queue { insert(name, "{}", 0, .Some(tx.id()))? }
+            })?
+        } catch { e => fail trouble(e) }
+    }
+}
+
+@derive(sql.Row)
+priv struct Row { id: u64, name: str, args: str, tries: u64, error: str, queued_at: i64, ended_at: i64 }
+
+@derive(sql.Row)
+priv struct Next { id: u64, name: str, args: str, tries: u64, state: str }
+
+priv fn trouble(e: sql.Error) -> spatter.Jobs.Error { spatter.Jobs.Error { message: "$e" } }
+
+/// The database's time in Unix milliseconds, as a part of a query.
+priv fn clock() -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() == .Postgres { sql"CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT)" }
+    else { sql"CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)" }
+}
+
+/// Makes the tables that aren't there. Copies of the app that start together do this one at a time,
+/// because PostgreSQL lets `IF NOT EXISTS` fail when another connection makes the same table.
+priv fn make_tables() -> bool needs { sql.Db } fails { sql.Error } {
+    let postgres = sql.Db.dialect() == .Postgres
+    let (id, big) = if postgres { ("BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", "BIGINT") } else { ("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER") }
+    let steps: Vec<str> = [
+        "CREATE TABLE IF NOT EXISTS spatter_jobs(id $id, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, tries $big NOT NULL, run_at $big NOT NULL, error TEXT NOT NULL, queued_at $big NOT NULL, ended_at $big NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS spatter_jobs_next ON spatter_jobs(state, run_at)",
+        "CREATE TABLE IF NOT EXISTS spatter_schedules(name TEXT PRIMARY KEY, cron TEXT NOT NULL, due $big NOT NULL)",
+    ]
+    sql.tx_write({ tx =>
+        // The number only has to differ from what the app itself locks. It is "spatter" in ASCII.
+        if postgres { let _ = sql.Db.run(.In(tx.id()), .Query, "SELECT CAST(pg_advisory_xact_lock(32493186189649266) AS TEXT)", [], 0)? }
+        for step in steps { let _ = sql.Db.run(.In(tx.id()), .Exec, step, [], 0)? }
+    })?
+    true
+}
+
+priv fn insert(name: str, args: str, delay_ms: i64, tx: Option<u64>) needs { sql.Db } fails { sql.Error } {
+    let query = sql"INSERT INTO spatter_jobs(name, args, state, tries, run_at, error, queued_at, ended_at) VALUES($name, $args, 'waiting', 0, ${clock()} + $delay_ms, '', ${clock()}, 0)"
+    match tx {
+        .None => { let _ = query.exec()? },
+        .Some(id) => {
+            let (text, values) = query.build(sql.Db.dialect())?
+            let _ = sql.Db.run(.In(id), .Exec, text, values.view_of(), 0)?
+        },
+    }
+}
+
+/// Looks first and takes then, so that looking doesn't hold up anyone who writes. When another
+/// worker takes the same job in between, this looks again.
+priv fn take_next(names: Vec<str>, lease_ms: i64, early: bool) -> Option<spatter.Jobs.Taken> needs { sql.Db } fails { sql.Error } {
+    if names.is_empty() { return .None }
+    let list = sql""
+    for i in 0..names.len() { list = if i == 0 { sql"${names[i]}" } else { sql"$list, ${names[i]}" } }
+    let ready = if early { sql"(state = 'waiting' OR (state = 'running' AND run_at <= ${clock()}))" } else { sql"state IN ('waiting', 'running') AND run_at <= ${clock()}" }
+    loop {
+        let .Some(next) = sql"SELECT id, name, args, tries, state FROM spatter_jobs WHERE $ready AND name IN ($list) ORDER BY run_at, id LIMIT 1".query_opt<Next>()? else { return .None }
+        let taken = sql"UPDATE spatter_jobs SET state = 'running', tries = tries + 1, run_at = ${clock()} + $lease_ms WHERE id = ${next.id} AND tries = ${next.tries} AND state = ${next.state} AND $ready".exec()?
+        if taken > 0 {
+            return .Some(spatter.Jobs.Taken { id: next.id, name: next.name.clone(), args: next.args.clone(), tries: next.tries + 1, interrupted: next.state == "running" })
+        }
+    }
+}
+
+/// Stores the end of try `tries`, unless another worker has the job by now.
+priv fn ending(id: u64, tries: u64, how: spatter.Jobs.Ended) -> sql.Query needs { sql.Db } {
+    let mine = sql"WHERE id = $id AND tries = $tries AND state = 'running'"
+    match how {
+        .Done { keep: false } => sql"DELETE FROM spatter_jobs $mine",
+        .Done { keep: true } => sql"UPDATE spatter_jobs SET state = 'finished', error = '', ended_at = ${clock()} $mine",
+        .Again { error, delay_ms } => sql"UPDATE spatter_jobs SET state = 'waiting', error = $error, run_at = ${clock()} + $delay_ms $mine",
+        .GivenUp { error } => sql"UPDATE spatter_jobs SET state = 'failed', error = $error, ended_at = ${clock()} $mine",
+        .Abandoned { error } => sql"UPDATE spatter_jobs SET state = 'failed', tries = tries - 1, error = $error, ended_at = ${clock()} $mine",
+        .Interrupted => sql"UPDATE spatter_jobs SET state = 'waiting', tries = tries - 1, run_at = ${clock()} $mine",
+    }
+}

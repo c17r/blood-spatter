@@ -24,6 +24,7 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | `ASPNETCORE_ENVIRONMENT` | `SPATTER_ENV` |
 | Options pattern | a struct with `@derive(config.Config)` and `spatter.load` |
 | User secrets | `.env` |
+| `BackgroundService`, Hangfire | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
 | `ILogger` | `std.Log` |
 | Swagger or OpenAPI | `/docs` and `/openapi.json` |
 | Entity Framework migrations | `sql.Migration` |

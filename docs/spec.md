@@ -232,21 +232,61 @@ Needs the first Blood release with the `html` package, which came after 0.0.22. 
 | Ending sign-ins | An option: the app keeps a list of sign-ins, so one can be ended early, or all of someone's |
 | Uploads | A size limit and allowed types per endpoint. Files go to a folder, under random names |
 | Live updates | From server to browser (server-sent events). WebSockets come later |
-| Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash |
+| Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash. [Details](#background-jobs) |
 | Response caching | Per endpoint, in memory, never for signed-in callers |
 | Several requests at a time | One slow handler no longer holds up everyone |
 | Site starter | `spatter new my-site --site`: pages, forms and accounts |
 
 **Order of work**
 
-6. New Blood release, several requests at a time
+6. Several requests at a time (**done**), new Blood release (waiting for it)
 7. Pages as code, layouts, static files, then template files
 8. Forms, CSRF protection, sessions
-9. Uploads, background jobs
+9. Background jobs (**done** early, because they don't need the new release), uploads
 10. Live updates, response caching
 11. Site starter and guides
 
-Not in version 2: sign-in with Google, Microsoft and GitHub, sending e-mail, translations, an admin panel, and browser refresh in `spatter dev`.
+### Background jobs
+
+A job is a function of a service that derives `spatter.Jobs`:
+
+```blood
+/// E-mails we send.
+@derive(spatter.Jobs)
+pub service Emails {
+    @spatter.keep(days: 7)
+    fn welcome(name: str) -> () fails { MailFailed }
+
+    /// Every night at 3:00 UTC.
+    @spatter.scheduled(cron: "0 3 * * *", if_missed: .Skip)
+    fn cleanup() -> () fails { DatabaseFailed }
+}
+
+Emails.Queue.welcome(user.name)?
+Emails.Queue.after(minutes: 10).welcome(user.name)?
+Emails.Queue.in_tx(tx.id()).welcome(user.name)?
+```
+
+| Topic | What happens |
+|---|---|
+| Calling | `Emails.welcome(..)` runs it now. `Emails.Queue.welcome(..)` queues it. Arguments are checked at build time and stored as JSON |
+| Transactions | A job queued with `in_tx(tx.id())` only exists if that transaction succeeds |
+| Failures | Five tries in total, with waits that grow from 10 seconds to an hour. `@spatter.retry(times: 3)` changes that for one job |
+| Giving up | The job stays, with its error, and the log says so. `spatter.Jobs.failed()` lists these jobs and `spatter.Jobs.retry(id)` tries one again. There is no web page for it |
+| Crashes | A job that was interrupted runs again, so **a job can run twice**. A try counts from its start, so a job that crashes the app is also given up |
+| Schedules | Cron, in UTC. With several copies of the app, one of them runs it. Runs missed while the app was off are made up for once, or not at all with `if_missed: .Skip` |
+| Where they run | Inside the app, on threads of their own. `jobs.workers` says how many, 2 unless set |
+| Storage | `spatter.sql.Jobs`, for SQLite and PostgreSQL, which makes its own tables. It is in a package of its own, `spatter.sql`, so that apps without a database don't need one. `spatter.Jobs.Memory` forgets jobs on restart |
+| Tests | Jobs wait until the test calls `spatter.Jobs.run_all()` |
+| Finished jobs | Deleted at once. `@spatter.keep(days: 7)`, on a job or a whole service, keeps them for `spatter.Jobs.finished()`. Failed ones stay until removed. **Kept jobs include their arguments**, which may be personal data |
+
+An app without jobs gets no table, no threads and no database dependency. The starters stay as they are, and a guide covers jobs.
+
+Not included: priorities, named queues, chains of jobs, a dashboard, and a separate program that runs jobs.
+
+### Not in version 2
+
+Sign-in with Google, Microsoft and GitHub, sending e-mail, translations, an admin panel, and browser refresh in `spatter dev`.
 
 ## Later versions
 
@@ -268,6 +308,7 @@ Not planned: a Blazor-style UI.
 - **Docs can't describe fields.** Blood 0.0.22 doesn't pass on the comments of types and fields, only those of services and endpoints.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **Only `spatter.Api` endpoints run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
+- **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
 - **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
 
 ## Decisions made
@@ -291,6 +332,7 @@ On Blood 0.0.22, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 - all tests of the framework, the command, the example and both starters
 - `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
 - the `Dockerfile` of a new app, with data that outlives the container
+- background jobs, with SQLite and PostgreSQL 18, through crashes, restarts and with up to four copies of the app
 
 On macOS only: the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
 

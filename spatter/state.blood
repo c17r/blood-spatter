@@ -3,9 +3,9 @@
 /// Covers [[spatter.Base]], [[AppState]], [[AppOptions]], [[Caller]].
 namespace spatter
 
-/// What spatter's own layers stand on: a silent log, and [[AppState]]. Part of [[spatter.Defaults]].
+/// What spatter's own layers stand on: a silent log, [[AppState]], and no background jobs. Part of [[spatter.Defaults]].
 /// An app that lists layers of its choice instead of those lists this one last.
-pub bundle spatter.Base = { AppState.Memory, std.Log.Null }
+pub bundle spatter.Base = { AppState.Memory, std.Log.Null, spatter.Jobs.Handlers.None, spatter.Jobs.Source.None }
 
 /// Someone who signed in.
 @derive(std.Json, Eq, Show)
