@@ -1,0 +1,74 @@
+/// The smallest complete spatter app: a todo API kept in memory.
+namespace todo
+
+pub type Title = str where self.len() > 0 && self.len() <= 80
+pub type Priority = u8 where 1 <= self && self <= 5
+
+@derive(std.Json, Eq, Show)
+pub struct Todo { pub id: u64, pub title: str, pub priority: u8 }
+
+@derive(std.Json)
+pub struct NewTodo { pub title: Title, pub priority: Priority }
+
+@derive(spatter.Api)
+pub service Todos {
+    /// One todo.
+    @http.get(path: "/todos/{id}")
+    fn get(id: u64) -> Todo fails { std.NotFound }
+
+    /// Add a todo.
+    @http.post(path: "/todos", status: 201)
+    @http.body(todo)
+    fn add(todo: NewTodo) -> Todo
+
+    /// Remove a todo.
+    @http.delete(path: "/todos/{id}")
+    fn remove(id: u64) -> () fails { std.NotFound }
+}
+
+pub layer Todos.Memory: Todos {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<Todo>>> = std.sync.Shared.new_mutex<Vec<Todo>>([])
+
+    fn get(id: u64) -> Todo fails { std.NotFound } {
+        let found = std.sync.Shared.with_mutex(rows, { rs => rs.find({ r => r.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+
+    fn add(todo: NewTodo) -> Todo {
+        std.sync.Shared.with_mutex(rows, { mut rs =>
+            let made = Todo { id: rs.len() + 1, title: todo.title.clone(), priority: todo.priority }
+            rs.push(made.clone())
+            made
+        })
+    }
+
+    fn remove(id: u64) -> () fails { std.NotFound } {
+        let gone = std.sync.Shared.with_mutex(rows, { mut rs =>
+            let before = rs.len()
+            rs.retain({ r => r.id != id })
+            rs.len() < before
+        })
+        if !gone { fail std.NotFound {} }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Defaults } {
+        spatter.run()?
+    }
+}
+
+test "a new todo can be read back" {
+    provide { Todos.Memory, Todos.App, spatter.Defaults, http.Call.Loopback } {
+        let api = Todos.Client { base: "http://local" }
+        let made = api.add(NewTodo { title: Title("milk"), priority: 2 })?
+        assert api.get(made.id)? == made
+    }
+}
+
+test "an invalid todo is refused" {
+    provide { Todos.Memory, Todos.App, spatter.Defaults } {
+        let bad = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "", "priority": 9}"#)
+        assert bad.status == 422
+    }
+}

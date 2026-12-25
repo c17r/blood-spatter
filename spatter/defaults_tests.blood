@@ -1,0 +1,115 @@
+/// Tests for `defaults.blood`, run in memory through `http.call`.
+namespace spatter
+
+priv layer Site: http.App needs { std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/broken", 1)?
+        b.add(.Get, "/custom", 2)?
+        b.add(.Get, "/framed", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        std.Log.info("in the handler")
+        match req.route_id {
+            1 => http.Response.status(500),
+            2 => http.Response.text(404, "no such widget"),
+            3 => http.Response.ok("ok").with_header("X-Frame-Options", "DENY"),
+            _ => http.Response.ok("home"),
+        }
+    }
+}
+
+priv layer OwnHealth: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(503, "warming up") }
+}
+
+priv fn body_of(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
+
+test "an ordinary response passes through with security headers" {
+    provide { Site, spatter.Defaults } {
+        let res = http.call(.Get, "/")
+        assert res.status == 200 && body_of(res) == "home"
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert res.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+    }
+}
+
+test "a security header the app set is kept" {
+    provide { Site, spatter.Defaults } {
+        assert http.call(.Get, "/framed").header("X-Frame-Options") == .Some("DENY")
+    }
+}
+
+test "errors without a body become problem details and keep their headers" {
+    provide { Site, spatter.Defaults } {
+        let missing = http.call(.Get, "/nope")
+        assert missing.status == 404 && missing.content_type == "application/problem+json"
+        assert body_of(missing) == r#"{"title":"Not Found","status":404}"#
+
+        let wrong = http.call(.Post, "/")
+        assert wrong.status == 405 && wrong.content_type == "application/problem+json"
+        assert wrong.header("Allow") is .Some(_)
+
+        assert http.call(.Get, "/broken").content_type == "application/problem+json"
+    }
+}
+
+test "an error the app wrote is left alone" {
+    provide { Site, spatter.Defaults } {
+        let res = http.call(.Get, "/custom")
+        assert res.status == 404 && body_of(res) == "no such widget"
+    }
+}
+
+test "health answers only reads and only when the app has no such route" {
+    provide { Site, spatter.Defaults } {
+        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Head, "/health").status == 200
+        assert http.call(.Post, "/health").status == 404
+    }
+    provide { OwnHealth, spatter.Defaults } {
+        assert http.call(.Get, "/health").status == 503
+    }
+}
+
+test "each default can be left out" {
+    provide { Site, std.Log.Null, ProblemErrors } {
+        assert http.call(.Get, "/health").status == 404
+        assert http.call(.Get, "/").header("X-Frame-Options") is .None
+    }
+}
+
+test "a request logs one line, without its query, under the caller's trace" {
+    let ring = log.Ring.Buffer.new(16)
+    defer log.Ring.Buffer.close(move ring)
+    provide { std.sys.Clock.Fixed, Site, spatter.Defaults, log.Ring(ring) } {
+        let trace = "0af7651916cd43dd8448eb211c80319c"
+        let res = http.call(.Get, "/?token=secret", "traceparent: 00-$trace-b7ad6b7169203331-01\r\n")
+        assert res.header("X-Request-Id") == .Some(trace.clone())
+
+        let events = ring.drain().filter { r => r.kind is .Event }
+        assert events.len() == 2
+        assert events[0].msg == "in the handler" && events[1].msg == "GET /"
+        for e in events {
+            let .Some(ctx) = e.ctx else { fail std.NotFound {} }
+            assert ctx.trace_id.to_hex() == trace
+            assert !"$e".contains("secret")
+        }
+    }
+}
+
+test "a server error is logged as an error and health checks as debug" {
+    let ring = log.Ring.Buffer.new(16)
+    defer log.Ring.Buffer.close(move ring)
+    provide { std.sys.Clock.Fixed, Site, spatter.Defaults, log.Ring(ring) } {
+        let _ = http.call(.Get, "/broken")
+        let _ = http.call(.Get, "/health")
+        let own = ring.drain().filter { r => r.kind is .Event && r.target == "spatter" }
+        assert own.len() == 2
+        assert own[0].level == .Error && own[1].level == .Debug
+    }
+}

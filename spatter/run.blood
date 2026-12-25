@@ -1,0 +1,55 @@
+/// Running an app.
+///
+/// Covers [[run]].
+namespace spatter
+
+priv fn address_of(text: str) -> Option<u32> {
+    match http.parse_ip(text) { .Some(.V4(addr)) => .Some(addr), _ => .None }
+}
+
+priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("spatter: $what")
+    std.sys.IoError { path: "settings", kind: .Invalid }
+}
+
+/// Reads [[Settings]] and serves the provided `http.App` until Ctrl-C or a termination signal, then
+/// lets open requests finish for up to `server.shutdown_ms`.
+///
+/// Bad settings and a port already in use are explained on stderr before it fails.
+pub fn run() needs {
+    http.App, ConsoleControl, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError, http.RouteConflict } {
+    let settings = try { load<Settings>()? } catch { e => fail refuse("$e") }
+    match settings.log_level {
+        "trace" | "debug" | "info" | "warn" | "error" => {},
+        _ => fail refuse("log.level must be trace, debug, info, warn or error"),
+    }
+    match settings.log_format {
+        "auto" | "text" | "json" => {},
+        _ => fail refuse("log.format must be auto, text or json"),
+    }
+    ConsoleControl.configure(settings.log_level, settings.log_format)
+    let .Some(addr) = address_of(settings.address) else {
+        fail refuse("server.address must be an IPv4 address such as 127.0.0.1 or 0.0.0.0")
+    }
+    let at = "${settings.address}:${settings.port}"
+    let listener = try { http.listen_on(addr, settings.port)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("spatter: could not listen on $at. Is another program using that port?")
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+
+    let env = environment()
+    std.Log.log(.Info, "spatter", "listening on http://$at", [.Str("environment", env)])
+    let options = http.ServeOptions {
+        addr,
+        config: http.Config { max_body: settings.max_body },
+        drain_ms: settings.shutdown_ms,
+    }
+    http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    std.Log.log(.Info, "spatter", "stopped")
+}

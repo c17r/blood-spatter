@@ -1,0 +1,122 @@
+/// The log a running app writes to stderr.
+///
+/// Covers [[spatter.Host]], [[Console]], [[ConsoleControl]].
+namespace spatter
+
+/// Everything an app needs from the machine it runs on: `std.sys.Host` and a log on stderr.
+/// Tests leave it out, so they touch neither. The log needs one to wrap: `spatter.Defaults` brings
+/// it, and an app without those lists `std.Log.Null`.
+pub bundle spatter.Host = { std.sys.Host, Console }
+
+/// How [[Console]] writes. [[run]] sets this from [[Settings]] when the app starts.
+pub shareable service ConsoleControl default ConsoleControl.None {
+    /// Applies `log.level` and `log.format`. Unknown names mean `info` and `auto`.
+    fn configure(level: str, format: str) -> ()
+}
+
+/// For apps that send `std.Log` somewhere else.
+pub layer ConsoleControl.None: ConsoleControl { fn configure(level: str, format: str) -> () {} }
+
+@derive(Copy, Eq)
+priv enum Format { Text, Pretty, Json }
+
+priv struct ConsoleState { priv seed: u64, priv min: std.log.Level, priv format: Format, priv open: Vec<std.log.SpanContext> }
+
+priv fn level_named(name: str) -> std.log.Level {
+    match name {
+        "trace" => .Trace,
+        "debug" => .Debug,
+        "warn" => .Warn,
+        "error" => .Error,
+        _ => .Info,
+    }
+}
+
+priv fn format_named(name: str) -> Format needs { std.sys.Stdio } {
+    match name {
+        "json" => .Json,
+        "text" => .Text,
+        _ => if std.sys.Stdio.is_tty(2) { .Pretty } else { .Text },
+    }
+}
+
+priv fn console_state() -> std.sync.Shared<std.sync.Mutex<ConsoleState>> needs { std.sys.Clock, std.sys.Stdio } {
+    let seed = std.rand.splitmix_mix(std.sys.Clock.wall().ns.to_u64() ^ std.rand.splitmix_mix(std.sys.Clock.now()))
+    std.sync.Shared.new_mutex<ConsoleState>(ConsoleState { seed, min: .Info, format: format_named("auto"), open: [] })
+}
+
+priv fn innermost(open: Vec<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+}
+
+@overflow(wrap)
+priv fn next_id(seed: u64) -> u64 {
+    let id = std.rand.splitmix_mix(seed + std.sync.next_unique_id() * std.rand.SPLITMIX_GAMMA)
+    if id == 0 { 1 } else { id }
+}
+
+/// Text lines show the trace ID as `request`, so the `X-Request-Id` of a response can be searched for.
+priv fn render(format: Format, move record: log.OwnedRecord) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(192)
+    if format != .Json {
+        if record.ctx is .Some(ctx) { record.fields.push(log.OwnedField.str("request", ctx.trace_id.to_hex())) }
+        record.ctx = .None
+    }
+    match format {
+        .Json => log.push_jsonl(mut out, record),
+        .Text => log.push_text(mut out, record, false),
+        .Pretty => log.push_text(mut out, record, true),
+    }
+    out
+}
+
+/// Writes one line per event at or above `log.level`. Events inside a span carry its trace ID.
+/// Spans write nothing themselves. Events are passed on to the `std.Log` layer beneath it.
+pub layer Console: std.Log, ConsoleControl needs { std.Log, std.sys.Stdio, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ConsoleState>> = console_state()
+
+    fn configure(level: str, format: str) -> () {
+        let chosen = format_named(format)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.min = level_named(level)
+            s.format = chosen
+        })
+    }
+
+    fn enabled(level: std.log.Level, target: str) -> bool { std.sync.Shared.with_mutex(state, { s => level >= s.min }) }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let (write, format, current) = std.sync.Shared.with_mutex(state, { s =>
+            let current: Option<std.log.SpanContext> = match ctx { .Some(c) => .Some(c), .None => innermost(s.open) }
+            (level >= s.min, s.format, current)
+        })
+        std.Log.emit(level, target, current, msg, fields)
+        if !write { return }
+        let line = render(format, log.OwnedRecord {
+            kind: .Event, level, target: target.clone(), ts_ns: std.sys.Clock.wall().ns, ctx: current,
+            parent_id: .None, msg: msg.clone(), fields: log.own_fields(fields), duration_ns: 0, status: .Unset,
+        })
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line.view_of()) ?? ()
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let start = std.sys.Clock.now()
+        let ctx = std.sync.Shared.with_mutex(state, { mut s =>
+            let outer: Option<std.log.SpanContext> = match parent { .Some(p) => .Some(p), .None => innermost(s.open) }
+            let trace_id = match outer {
+                .Some(o) => o.trace_id,
+                .None => std.log.TraceId.from_u64s(next_id(s.seed), next_id(s.seed)),
+            }
+            let made = std.log.SpanContext { trace_id, span_id: std.log.SpanId.from_u64(next_id(s.seed)), flags: 1 }
+            s.open.push(made)
+            made
+        })
+        let parent_id: Option<std.log.SpanId> = match parent { .Some(p) => .Some(p.span_id), .None => .None }
+        .Some(std.log.SpanOpen.new(ctx, parent_id, start))
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let (ctx, _, _) = std.log.SpanOpen.into_parts(move open)
+        std.sync.Shared.with_mutex(state, { mut s => s.open.retain({ c => c.span_id != ctx.span_id }) })
+    }
+}

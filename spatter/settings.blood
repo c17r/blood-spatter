@@ -1,0 +1,97 @@
+/// Layered settings: `app.toml`, `app.<environment>.toml`, `.env`, then environment variables.
+/// Later sources win. Every file is optional.
+///
+/// An environment variable (or `.env` entry) sets the key it spells with `__` between the parts, in
+/// any case: `SERVER__PORT=9000` sets `server.port`. A field can also name one of its own, as in
+/// `@config.Config(key: "server.port", env: "PORT")`.
+///
+/// Covers [[Settings]], [[load]], [[environment]], [[is_development]].
+namespace spatter
+
+/// The environment variable that names the environment an app runs in.
+pub const ENVIRONMENT_VAR: str = "SPATTER_ENV"
+
+/// Settings spatter itself reads.
+@derive(config.Config)
+pub struct Settings {
+    /// Port to listen on. `PORT` works too, because many hosts set it.
+    @config.Config(key: "server.port", env: "PORT")
+    pub port: u16 = 8080,
+    /// IPv4 address to listen on. `0.0.0.0` accepts connections from other machines.
+    @config.Config(key: "server.address")
+    pub address: str = "127.0.0.1",
+    /// Largest request body accepted, in bytes.
+    @config.Config(key: "server.max_body")
+    pub max_body: u64 = 1048576,
+    /// How long open requests may take to finish after a stop signal, in milliseconds.
+    @config.Config(key: "server.shutdown_ms")
+    pub shutdown_ms: u64 = 5000,
+    /// Least severe level written: `trace`, `debug`, `info`, `warn` or `error`.
+    @config.Config(key: "log.level")
+    pub log_level: str = "info",
+    /// `auto` (colored on a terminal), `text` or `json`.
+    @config.Config(key: "log.format")
+    pub log_format: str = "auto",
+}
+
+/// Name of the environment this app runs in: `SPATTER_ENV`, or `production` when it isn't set.
+pub fn environment() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(ENVIRONMENT_VAR) ?? "production"
+}
+
+/// Whether [[environment]] is `development`.
+pub fn is_development() -> bool needs { std.sys.Env } { environment() == "development" }
+
+/// The dotted settings key `name` spells (`SERVER__PORT` is `server.port`), or `None` when it has
+/// no `__` between two parts.
+priv fn key_of(name: str) -> Option<str> {
+    let parts = name.split("__")
+    if parts.len() < 2 { return .None }
+    for p in parts { if p.is_empty() { return .None } }
+    .Some(std.text.ascii_lower_str(std.text.join(parts, ".")))
+}
+
+/// Adds `name` under its own spelling when it is all capitals (so it can't shadow a TOML key), and
+/// under the dotted key it spells.
+priv fn push_variable(mut pairs: Vec<(str, str)>, name: str, value: str) {
+    if std.text.ascii_upper_str(name) == name { pairs.push((name.clone(), value.clone())) }
+    if key_of(name) is .Some(key) { pairs.push((key, value.clone())) }
+}
+
+priv fn unreadable(path: str, message: str) -> config.Error {
+    let err = config.Error.new()
+    err.push(config.Issue {
+        key: "", kind: .InvalidSyntax, message: message.clone(),
+        origin: .Some(config.Origin.dotenv(path, "", .None)), secret: false,
+    })
+    err
+}
+
+priv fn dotenv_layer(path: str) -> config.Snapshot needs { std.sys.Fs } fails { config.Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return config.Snapshot.new(),
+        std.sys.IoError { kind, .. } => fail unreadable(path, "could not read file: ${kind.message()}"),
+        std.Malformed { .. } => fail unreadable(path, "file is not valid UTF-8"),
+    }
+    let pairs: Vec<(str, str)> = []
+    for entry in config.dotenv.parse(text, path)? { push_variable(mut pairs, entry.key, entry.value) }
+    config.Snapshot.from_pairs(pairs, path)
+}
+
+/// Merges every settings source into one snapshot.
+priv fn snapshot() -> config.Snapshot needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let vars: Vec<(str, str)> = []
+    for (name, value) in std.sys.Env.vars() { push_variable(mut vars, name, value) }
+    config.Loader.new()
+        .with_toml_file("app.toml", true)
+        .with_toml_file("app.${environment()}.toml", true)
+        .with_snapshot(dotenv_layer(".env")?)
+        .with_snapshot(config.Snapshot.from_pairs(vars, "environment"))
+        .finish()?
+}
+
+/// Reads your own settings, declared as a struct with `@derive(config.Config)`, from the same
+/// sources as [[Settings]]. Fails with every problem at once.
+pub fn load<T: config.Config>() -> T from {} needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    snapshot()?.decode<T>()?
+}

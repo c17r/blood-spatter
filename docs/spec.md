@@ -1,0 +1,242 @@
+# Spatter product spec
+
+Status: **approved**. Milestone 1 of version 1 is built.
+
+Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
+
+## Principles
+
+1. **It should feel like Blood.** Apps are services and layers. Spatter adds no container, reflection or hidden startup code.
+2. **Build on Blood's own packages.** Spatter adds only what `http`, `html`, `sql`, `config`, `jwt`, `ratelimit` and `otel` don't have.
+3. **Batteries included, each one removable.** `spatter.Defaults` is a plain list of layers. To drop one, list the others yourself.
+4. **Mistakes fail early and closed.** A bad route, or a permission with no sign-in behind it, should stop the build.
+5. **Users are optional.** Endpoints are open unless they say otherwise, as in ASP.NET. An app without sign-in contains no trace of it.
+6. **Every app can be tested without a network.**
+
+## What an app looks like
+
+### Without users
+
+This is a whole app. It has no concept of users, and nothing asks it to.
+
+```blood
+namespace todo
+
+pub type Title = str where self.len() > 0 && self.len() <= 80
+pub type Priority = u8 where 1 <= self && self <= 5
+
+@derive(std.Json, Eq, Show)
+pub struct Todo { pub id: u64, pub title: str, pub priority: u8 }
+
+@derive(std.Json)
+pub struct NewTodo { pub title: Title, pub priority: Priority }
+
+@derive(spatter.Api)
+pub service Todos {
+    /// One todo.
+    @http.get(path: "/todos/{id}")
+    fn get(id: u64) -> Todo fails { std.NotFound }
+
+    /// Add a todo.
+    @http.post(path: "/todos", status: 201)
+    @http.body(todo)
+    fn add(todo: NewTodo) -> Todo
+
+    /// Remove a todo.
+    @http.delete(path: "/todos/{id}")
+    fn remove(id: u64) -> () fails { std.NotFound }
+}
+
+pub layer Todos.Memory: Todos {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<Todo>>> = std.sync.Shared.new_mutex<Vec<Todo>>([])
+
+    fn get(id: u64) -> Todo fails { std.NotFound } {
+        let found = std.sync.Shared.with_mutex(rows, { rs => rs.find({ r => r.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+
+    fn add(todo: NewTodo) -> Todo {
+        std.sync.Shared.with_mutex(rows, { mut rs =>
+            let made = Todo { id: rs.len() + 1, title: todo.title.clone(), priority: todo.priority }
+            rs.push(made.clone())
+            made
+        })
+    }
+
+    fn remove(id: u64) -> () fails { std.NotFound } {
+        let gone = std.sync.Shared.with_mutex(rows, { mut rs =>
+            let before = rs.len()
+            rs.retain({ r => r.id != id })
+            rs.len() < before
+        })
+        if !gone { fail std.NotFound {} }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Defaults } {
+        spatter.run()?
+    }
+}
+
+test "a new todo can be read back" {
+    provide { Todos.Memory, Todos.App, spatter.Defaults, http.Call.Loopback } {
+        let api = Todos.Client { base: "http://local" }
+        let made = api.add(NewTodo { title: Title("milk"), priority: 2 })?
+        assert api.get(made.id)? == made
+    }
+}
+
+test "an invalid todo is refused" {
+    provide { Todos.Memory, Todos.App, spatter.Defaults } {
+        let bad = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "", "priority": 9}"#)
+        assert bad.status == 422
+    }
+}
+```
+
+- **`Title` and `Priority`** are the validation. Blood checks the rules when it decodes the request, so a handler never sees a bad value.
+- **`service Todos`** is the API. `@derive(spatter.Api)` generates the router and a typed client, using Blood's own `http.Api` underneath.
+- **`layer Todos.Memory`** is the implementation. Swap it for one that uses `sql` without touching the API.
+- **`provide { .. }`** in `main` is the app setup. It replaces ASP.NET's `builder.Services` and `app.Use...`. The last layer listed sees the request first, so `spatter.Defaults` goes last.
+
+Sending `{"title": "", "priority": 9}` answers `422` and names every invalid field (exact wording to be settled while building):
+
+```json
+{
+  "title": "Unprocessable Content",
+  "status": 422,
+  "errors": {
+    "title": ["must be 1 to 80 characters"],
+    "priority": ["must be between 1 and 5"]
+  }
+}
+```
+
+### Adding sign-in
+
+Mark the endpoints that need it, and say how people sign in. Everything else stays open.
+
+```blood
+@derive(spatter.Api)
+pub service Todos {
+    /// One todo. Open to everyone.
+    @http.get(path: "/todos/{id}")
+    fn get(id: u64) -> Todo fails { std.NotFound }
+
+    /// Add a todo. Any signed-in user.
+    @http.post(path: "/todos", status: 201)
+    @http.body(todo)
+    @spatter.auth
+    fn add(todo: NewTodo) -> Todo
+
+    /// Remove a todo. Admins only.
+    @http.delete(path: "/todos/{id}")
+    @spatter.auth(role: "admin")
+    fn remove(id: u64) -> () fails { std.NotFound }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Auth.Jwt, spatter.Defaults } {
+        spatter.run()?
+    }
+}
+
+test "only admins can remove a todo" {
+    provide { Todos.Memory, Todos.App, spatter.Auth.Test, spatter.Defaults } {
+        assert http.call(.Delete, "/todos/1").status == 401
+
+        spatter.Auth.sign_in("ada", ["member"])
+        assert http.call(.Delete, "/todos/1").status == 403
+
+        spatter.Auth.sign_in("grace", ["admin"])
+        assert http.call(.Delete, "/todos/1").status == 404 // allowed, but there is no todo 1
+    }
+}
+```
+
+If an endpoint has `@spatter.auth` and `main` provides no sign-in layer, the app **doesn't compile**. Handlers that want to know who is calling ask for `needs { spatter.User }`.
+
+To protect a whole API, put `@spatter.auth` on the service and `public: true` on the exceptions, like `[Authorize]` and `[AllowAnonymous]`.
+
+### For ASP.NET developers
+
+| ASP.NET | Spatter |
+|---|---|
+| Controller or Minimal API | a `service` with `@derive(spatter.Api)` |
+| Dependency injection | `needs { .. }` and `provide { .. }` |
+| Middleware | a layer that wraps `http.App` |
+| `[Authorize]` | `@spatter.auth` |
+| `[Authorize(Roles = "admin")]` | `@spatter.auth(role: "admin")` |
+| `[AllowAnonymous]` | `public: true` |
+| Data annotations | refined types |
+| `HttpContext.User` | `spatter.User` |
+| `appsettings.json` | `app.toml` |
+| `WebApplicationFactory` | `http.call(..)` in a test |
+
+## Version 1: APIs
+
+| Feature | What you get |
+|---|---|
+| Defaults | Request logging, request IDs, error responses, security headers, `/health`, graceful shutdown |
+| Validation | Refined types on inputs. One `422` response lists every invalid field |
+| Errors | One JSON shape for every error (RFC 9457 problem details). Details stay in the log, not the response |
+| Config | `app.toml`, then `app.<env>.toml`, then `.env`, then environment variables. Later ones win. Secrets never print |
+| Sign-in | JWT bearer tokens and signed cookies. `spatter.User` says who is calling |
+| Permissions | Roles and named policies, per endpoint |
+| Protection | Rate limits and CORS, off until configured |
+| API docs | `/openapi.json` and a docs page, on in development and off in production |
+| Database | Optional. The starter app uses `sql` with SQLite and migrations |
+| Testing | Sign in as anyone and call the app in memory |
+| Tools | `spatter new` creates an app. `spatter dev` rebuilds and restarts on save |
+
+**Order of work**
+
+1. Pipeline, defaults, errors, config (**done**)
+2. Validation
+3. Sign-in, permissions, rate limits, CORS
+4. API docs
+5. Starter app, `spatter new`, `spatter dev`, guides (including "Coming from ASP.NET")
+
+**Version 1 is done when** someone new can go from `spatter new` to a tested API with sign-in and a database using only the docs, on macOS and Linux.
+
+## Later versions
+
+| Version | Scope |
+|---|---|
+| 2: sites | Server-rendered pages and forms, sessions, CSRF protection, file uploads, real-time, background jobs, response caching, external sign-in |
+| 3: stretch | An ORM in the spirit of Entity Framework |
+| 4: maybe | Accounts in the spirit of ASP.NET Identity: registration, password reset, user storage |
+
+Not planned: a Blazor-style UI.
+
+## Limits to be honest about
+
+- **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
+- **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The docs will show how to run Spatter under a supervisor that restarts it.
+- **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
+- **Upgrades will break things.** Each Spatter release targets one Blood release, starting with 0.0.22. Blood's `dev` branch has already renamed `Todos.App` to `Todos.Http.App`.
+- **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
+
+## Decisions made
+
+1. **Endpoints are open by default**, as in ASP.NET. Sign-in is something an app adds.
+2. **Middleware runs in Blood's order.** The last layer listed sees the request first. ASP.NET is the reverse, so the "Coming from ASP.NET" guide covers it.
+3. **Validation reports every invalid field at once**, with readable messages. Blood alone stops at the first.
+4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.App`.
+
+5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
+
+## What has been checked
+
+On Blood 0.0.22 and macOS, throwaway prototypes confirmed:
+
+- wrapping layers work as middleware, including on a running server
+- refined types reject bad request bodies with a `422`
+- `spatter.Api` can build on `http.Api` and generate the permission checks
+- both sample apps compile and their tests pass, with stand-ins for `spatter.Auth`, `spatter.Defaults` and `spatter.run`
+- `@spatter.auth` with no sign-in layer is a compile error
+
+**Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. The docs will only show `spatter.Api`, and closing this properly is part of the sign-in work.
+
+Not yet tried: whole-service `@spatter.auth`, reporting every invalid field at once, sign-in with real tokens, `spatter dev`, and anything on Linux.

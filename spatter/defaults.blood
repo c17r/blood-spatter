@@ -1,0 +1,92 @@
+/// The layers every app starts with. Each wraps the app and can be listed on its own.
+///
+/// Covers [[spatter.Defaults]], [[RequestLog]], [[SecurityHeaders]], [[ProblemErrors]], [[Health]].
+namespace spatter
+
+/// Request log, security headers, problem-details errors and `/health`.
+///
+/// Goes last in `provide`, because the last layer listed sees the request first. To leave one out,
+/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestLog`.
+///
+/// `std.Log.Null` is the silent log underneath, so tests need no host. `spatter.Host` puts a real
+/// one on top of it.
+pub bundle spatter.Defaults = { Health, ProblemErrors, SecurityHeaders, RequestLog, std.Log.Null }
+
+priv fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "?" }
+
+/// Logs one line per request with its status and duration, and tags everything logged meanwhile
+/// with the same trace ID. The ID goes back in `X-Request-Id`, and an incoming `traceparent` is
+/// continued. Query strings are left out, because they often hold secrets.
+pub layer RequestLog: http.App needs { http.App, std.Log } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        let parent: Option<std.log.SpanContext> = match req.header("traceparent") {
+            .Some(raw) => std.log.parse_traceparent(raw),
+            .None => .None,
+        }
+        let method = http.method_name(req.method())
+        let path = path_of(req)
+        let span = std.Log.span_at(.Info, "spatter", parent, "request")
+        let res = http.App.handle(mut req)
+        if span.context() is .Some(ctx) { res = res.with_header("X-Request-Id", ctx.trace_id.to_hex()) }
+        let level: std.log.Level = if res.status >= 500 { .Error } else if path == HEALTH_PATH { .Debug } else { .Info }
+        let ms = (std.perf.now_ns() - start).to_f64() / 1000000.0
+        std.Log.log(level, "spatter", "$method $path", [.Uint("status", res.status.to_u64()), .Float("ms", ms)])
+        span.end()
+        res
+    }
+    ..
+}
+
+priv fn with_missing_header(move res: http.Response, name: str, value: str) -> http.Response {
+    if res.header(name) is .Some(_) { res } else { res.with_header(name, value) }
+}
+
+/// Adds headers that switch off risky browser behavior: guessing content types, being framed by
+/// other sites, and sending full addresses to other sites. A header the app set itself is kept.
+pub layer SecurityHeaders: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        res = with_missing_header(res, "X-Content-Type-Options", "nosniff")
+        res = with_missing_header(res, "X-Frame-Options", "SAMEORIGIN")
+        with_missing_header(res, "Referrer-Policy", "strict-origin-when-cross-origin")
+    }
+    ..
+}
+
+/// Whether `res` is an error with nothing in it but the standard text for its status.
+priv fn is_bare_error(res: http.Response) -> bool {
+    if res.status < 400 { return false }
+    match res.body {
+        .Empty => true,
+        .Text(text) => text.is_empty() || text.trim() == http.reason(res.status),
+        _ => false,
+    }
+}
+
+/// Gives errors that have no body of their own, such as an unknown path, the same RFC 9457 JSON
+/// shape as every other error. An error the app wrote itself is left alone.
+pub layer ProblemErrors: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        if !is_bare_error(res) { return res }
+        let problem = http.Response.status_problem(res.status)
+        problem.headers = res.headers
+        problem
+    }
+    ..
+}
+
+/// Where [[Health]] answers.
+pub const HEALTH_PATH: str = "/health"
+
+/// Answers `GET /health` with `200` while the app is able to take requests, for load balancers and
+/// process supervisors. A route of the app's own at the same path wins.
+pub layer Health: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let asks = (req.method() is .Get || req.method() is .Head) && path_of(req) == HEALTH_PATH
+        if asks && req.match_status == 404 { return http.Response.ok("healthy") }
+        http.App.handle(mut req)
+    }
+    ..
+}
