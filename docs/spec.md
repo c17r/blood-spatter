@@ -1,6 +1,6 @@
 # Spatter product spec
 
-Status: **approved**. All of version 1 is built.
+Status: **approved**. All of version 1 is built. Version 2 is next.
 
 Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
 
@@ -216,13 +216,44 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 
 **Version 1 is done when** someone new can go from `spatter new` to a tested API with sign-in and a database using only the docs, on macOS and Linux.
 
+## Version 2: sites
+
+Needs the first Blood release with the `html` package, which came after 0.0.22. Spatter follows the names in that release, such as `Todos.Http.App` for `Todos.App`.
+
+| Feature | What you get |
+|---|---|
+| Pages | Functions that return HTML, with values escaped automatically. A layout is a function that takes a page |
+| Template files | An optional extra, right after pages as code. They have values, `if`, `for`, layouts and includes. **Undecided:** read when the app starts, or turned into Blood code |
+| Static files | From `public/`, cached by browsers. No bundling of CSS or JavaScript |
+| Forms | The same rules as JSON. An invalid form comes back with what was typed, except passwords, and a message beside each field |
+| CSRF protection | On by default for forms. APIs that use tokens aren't affected |
+| Sessions | For temporary data, in the database or in memory. Sign-in stays separate, in its own cookie |
+| One-time messages | "Saved!" after a redirect, in a small signed cookie. They don't need sessions |
+| Ending sign-ins | An option: the app keeps a list of sign-ins, so one can be ended early, or all of someone's |
+| Uploads | A size limit and allowed types per endpoint. Files go to a folder, under random names |
+| Live updates | From server to browser (server-sent events). WebSockets come later |
+| Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash |
+| Response caching | Per endpoint, in memory, never for signed-in callers |
+| Several requests at a time | One slow handler no longer holds up everyone |
+| Site starter | `spatter new my-site --site`: pages, forms and accounts |
+
+**Order of work**
+
+6. New Blood release, several requests at a time
+7. Pages as code, layouts, static files, then template files
+8. Forms, CSRF protection, sessions
+9. Uploads, background jobs
+10. Live updates, response caching
+11. Site starter and guides
+
+Not in version 2: sign-in with Google, Microsoft and GitHub, sending e-mail, translations, an admin panel, and browser refresh in `spatter dev`.
+
 ## Later versions
 
 | Version | Scope |
 |---|---|
-| 2: sites | Server-rendered pages and forms, sessions, CSRF protection, file uploads, real-time, background jobs, response caching, external sign-in |
 | 3: stretch | An ORM in the spirit of Entity Framework |
-| 4: maybe | Accounts in the spirit of ASP.NET Identity: registration, password reset, user storage |
+| 4: maybe | Accounts in the spirit of ASP.NET Identity: registration, password reset, user storage. With it, sign-in with Google, Microsoft and GitHub, as a package of its own that also works without accounts |
 
 Not planned: a Blazor-style UI.
 
