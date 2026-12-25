@@ -223,7 +223,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | Feature | What you get |
 |---|---|
 | Pages | Functions that return HTML, with values escaped automatically. A layout is a function that takes a page |
-| Template files | An optional extra, right after pages as code. They have values, `if`, `for`, layouts and includes. **Undecided:** read when the app starts, or turned into Blood code |
+| Template files | An optional extra: HTML files in `templates/`, written like `html".."` in Blood. `spatter templates` turns them into functions such as `Views.home(..)`, so mistakes stop the build |
 | Error pages | People get a page that says what is wrong, which the app can replace. APIs keep answering JSON |
 | Static files | From `public/`, of any size, cached by browsers. No bundling of CSS or JavaScript |
 | Forms | The same rules as JSON. An invalid form comes back with what was typed, except passwords, and a message beside each field |
@@ -241,7 +241,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 **Order of work**
 
 6. Several requests at a time (**done**), new Blood release (**done**)
-7. Pages as code, layouts, static files (**done**), then template files
+7. Pages as code, layouts, static files, template files (**done**)
 8. Forms, CSRF protection, sessions
 9. Background jobs (**done** early, because they don't need the new release), uploads
 10. Live updates, response caching

@@ -14,6 +14,11 @@ priv enum Command {
     },
     @cli.Command(help: "Run the app in this folder in development mode, and restart it whenever you save a file")
     Dev,
+    @cli.Command(help: "Turn the files in templates/ into views.blood. 'spatter dev' does this by itself")
+    Templates {
+        @cli.Command(help: "Only say whether views.blood is up to date")
+        check: bool,
+    },
 }
 
 /// Something to tell the user before giving up.
@@ -43,6 +48,7 @@ pub fn main() {
                 match command {
                     .New { name, auth } => create(name, auth)?,
                     .Dev => develop()?,
+                    .Templates { check } => templates(check)?,
                 }
                 0
             } catch {

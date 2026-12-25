@@ -116,4 +116,4 @@ There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for 
 
 ### Pages are code
 
-There are no `.cshtml` files. [Pages](pages.md) and layouts are functions that return HTML. Forms, sessions and SignalR-style connections are planned.
+[Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. Forms, sessions and SignalR-style connections are planned.

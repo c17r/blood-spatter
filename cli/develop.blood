@@ -22,6 +22,9 @@ priv fn look(folder: str) -> Vec<Seen> needs { std.sys.Fs } {
     let out: Vec<Seen> = []
     let folders: Vec<str> = [folder.clone()]
     let next = 0
+    // What is made from the templates changes with them, which must not count twice.
+    let made = if has_templates(folder) { std.path.join(folder, VIEWS) } else { "" }
+    let templates = "${std.path.join(folder, TEMPLATES)}/"
     while next < folders.len() {
         let at = folders[next].clone()
         next = next + 1
@@ -30,7 +33,7 @@ priv fn look(folder: str) -> Vec<Seen> needs { std.sys.Fs } {
             let path = std.path.join(at, e.name)
             if e.kind is .Dir {
                 if !e.name.starts_with(".") { folders.push(path) }
-            } else if matters(e.name) {
+            } else if path != made && (matters(e.name) || (e.name.ends_with(".html") && path.starts_with(templates))) {
                 let stat = std.sys.Fs.stat(path) catch { _ => continue }
                 out.push(Seen { path, modified: stat.modified.ns, len: stat.len })
             }
@@ -78,8 +81,14 @@ priv const BUILDS: str = ".spatter"
 priv fn program(build: u64) -> str { "$BUILDS/app-${build % 2}" }
 
 /// Builds the app, and says so. What is wrong with it comes from Blood itself.
-priv fn build_app(build: u64) -> bool needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn build_app(build: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
     note("building...")
+    if has_templates(".") {
+        let _ = write_views(".") catch { Problem { text } => {
+            note(text)
+            return false
+        } }
+    }
     blood(["build", "--dev", "-o", program(build)], ".")?
 }
 

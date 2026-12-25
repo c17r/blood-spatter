@@ -28,7 +28,7 @@ Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), w
 | `APP_KEY` | `AUTH__SECRET` |
 | Migrations | `sql.Migration`, run when the app starts |
 | Eloquent | SQL, with rows as structs |
-| Blade views and layouts | functions that return HTML: see [Pages](pages.md) |
+| Blade views and layouts | functions that return HTML, or files in `templates/`: see [Pages](pages.md) |
 | `public/`, `Vite::asset(..)` | `public/`, `spatter.asset(..)`, without bundling |
 | `errors/404.blade.php` | a layer for `spatter.ErrorPage` |
 | A job class and `SendWelcome::dispatch($name)` | a function of a service with `@derive(spatter.Jobs)`, and `Emails.Queue.welcome(name)` |

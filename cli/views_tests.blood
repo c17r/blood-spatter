@@ -1,0 +1,76 @@
+/// Tests for `views.blood`.
+namespace spatter_cli
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+priv fn problem_of(file: str, text: str) -> str { try { let _ = view(file, text)?; "" } catch { Problem { text } => text.clone() } }
+
+test "templates become functions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app/templates/users")?
+        put("app/package.blood", "Package {\n    name: \"my_shop\"\n    deps: [ Dep { name: \"http\" } ]\n}\n")?
+        put("app/templates/home.html", "<p>Hi</p>")?
+        put("app/templates/users/row.html", "<!-- (user: User, f: (str) -> str) needs { spatter.Assets } -->\r\n<li>$${user.name}</li>\r\n")?
+        put("app/templates/.home.html.swp", "x")?
+        put("app/templates/notes.txt", "x")?
+        assert write_views("app")?
+        assert std.sys.Fs.read_text("app/views.blood")? == r##"/// Made from the files in `templates` by `spatter templates`. Changes here get lost.
+namespace my_shop
+
+// templates/home.html
+fn Views.home() -> html.Html {
+html"""
+<p>Hi</p>
+"""
+}
+
+// templates/users/row.html
+fn Views.users.row(user: User, f: (str) -> str) -> html.Html needs { spatter.Assets } {
+html"""
+<li>${user.name}</li>
+"""
+}
+"##
+        assert !write_views("app")?
+        put("app/templates/home.html", "<p>Hello</p>")?
+        assert write_views("app")?
+    }
+}
+
+test "a file someone wrote is not overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("templates")?
+        put("package.blood", "Package {\n    name: \"shop\"\n}\n")?
+        put("views.blood", "namespace shop\n")?
+        let problem = try { let _ = write_views(".")?; "" } catch { Problem { text } => text.clone() }
+        assert problem.contains("was not made by this command")
+        assert std.sys.Fs.read_text("views.blood")? == "namespace shop\n"
+    }
+}
+
+test "spaces around what a template takes don't matter" {
+    let usual = view("templates/row.html", "<!-- (a: str) -->\n<p></p>\n")?
+    assert usual.contains("fn Views.row(a: str) -> html.Html {")
+    for text in ["<!--(a: str)-->\n<p></p>\n", "\n\n  <!--   (a: str)   -->\n<p></p>"] { assert view("templates/row.html", text)? == usual }
+}
+
+test "templates that can't work are refused" {
+    assert problem_of("templates/home.html", "<!-- a comment -->\n<p></p>") == ""
+    for name in ["Home", "my-home", "2nd", "for", "été"] { assert problem_of("templates/$name.html", "").contains("can't be the name of a function") }
+    assert problem_of("templates/home.html", "<!-- (a: str").contains("no `-->`")
+    assert problem_of("templates/home.html", "<!-- (a: str -->").contains("without its `)`")
+}
+
+test "templates are code of the app, and what is made from them is not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("templates/users")?
+        std.sys.Fs.make_dir_all("public")?
+        for f in ["main.blood", "views.blood", "templates/users/row.html", "public/plain.html"] { put(f, "1")? }
+        let seen = look(".")
+        assert seen.len() == 2
+        put("views.blood", "longer")?
+        assert changed(mut seen) is .None
+        put("templates/users/row.html", "longer")?
+        assert changed(mut seen) is .Some(.Code)
+    }
+}

@@ -1,0 +1,130 @@
+/// `spatter templates`: turns the files in `templates` into Blood code.
+///
+/// A template is the inside of an `html".."` text, so there is nothing to parse but its first line.
+namespace spatter_cli
+
+priv const TEMPLATES: str = "templates"
+priv const VIEWS: str = "views.blood"
+/// How the generated file starts, and how to tell it from a file someone wrote.
+priv const MARK: str = "/// Made from the files in `templates` by `spatter templates`. Changes here get lost.\n"
+
+/// The code for every template of the app in `folder`.
+priv fn views_of(folder: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let out = "${MARK}namespace ${namespace_of(folder)?}\n"
+    for file in template_files(folder)? {
+        let path = std.path.join(folder, file)
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "could not read $file" } }
+        out.push("\n")
+        out.push(view(file, text.replace("\r\n", "\n"))?)
+    }
+    out
+}
+
+/// Every template, such as `templates/users/row.html`, in alphabetical order.
+priv fn template_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [TEMPLATES]
+    let next = 0
+    while next < folders.len() {
+        let at = folders[next].clone()
+        next = next + 1
+        let entries = std.sys.Fs.list(std.path.join(folder, at)) catch { _ => fail Problem { text: "could not read the folder $at" } }
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let path = "$at/${e.name}"
+            if e.kind is .Dir { folders.push(path) } else if e.name.ends_with(".html") { out.push(path) }
+        }
+    }
+    out.sort_by({ a, b => a.cmp(b) })
+    out
+}
+
+/// The name of the app's package, which is also the namespace of its code.
+priv fn namespace_of(folder: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "package.blood")) catch { _ => fail Problem { text: "there is no package.blood here. Run this in the folder of your app" } }
+    for line in text.split("\n") {
+        let words = line.trim().split("\"")
+        if words.len() >= 3 && words[0].trim() == "name:" { return words[1].clone() }
+    }
+    fail Problem { text: "package.blood doesn't say the name of the app" }
+}
+
+/// `users.row` for `templates/users/row.html`.
+priv fn view_name(file: str) -> str fails { Problem } {
+    // Taken as names of apps, but fine here.
+    let fine: Vec<str> = ["config", "crate", "http", "log", "spatter", "sql", "std"]
+    let inner = file[TEMPLATES.len() + 1..file.len() - 5].clone()
+    for part in inner.split("/") {
+        let fits = part != "" && part.byte(0) >= 'a' && part.byte(0) <= 'z'
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            fits = fits && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')
+        }
+        for word in TAKEN { if part == word && !fine.contains(word) { fits = false } }
+        if !fits { fail Problem { text: "$file: '$part' can't be the name of a function. Use lowercase letters, digits and _, starting with a letter, and no word of Blood" } }
+    }
+    inner.replace("/", ".")
+}
+
+/// The function for one template. Its first line may say what it takes, as in
+/// `<!-- (title: str, body: html.Html) needs { spatter.Assets } -->`.
+priv fn view(file: str, text: str) -> str fails { Problem } {
+    let takes = "()"
+    let rest = ""
+    let page = text.clone()
+    let start = text.trim().clone()
+    if start.starts_with("<!--") && start[4..start.len()].trim().starts_with("(") {
+        let end = start.find("-->") catch { _ => fail Problem { text: "$file: the first line has no `-->`" } }
+        let head = start[4..end].trim().clone()
+        let close = closing(head) ?? fail Problem { text: "$file: the first line has a `(` without its `)`" }
+        takes = head[0..close + 1].clone()
+        rest = head[close + 1..head.len()].trim().clone()
+        page = start[end + 3..start.len()].clone()
+        if page.starts_with("\n") { page = page[1..page.len()].clone() }
+    }
+    if rest != "" { rest = " $rest" }
+    let gap = if page.ends_with("\n") { "" } else { "\n" }
+    "// $file\nfn Views.${view_name(file)?}$takes -> html.Html$rest {\nhtml\"\"\"\n$page$gap\"\"\"\n}\n"
+}
+
+/// Where the `(` that `text` starts with is closed.
+priv fn closing(text: str) -> Option<u64> {
+    let open: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '(' { open += 1 }
+        if text.byte(i) == ')' { open -= 1; if open == 0 { return .Some(i) } }
+    }
+    .None
+}
+
+/// Whether the app has templates.
+priv fn has_templates(folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(folder, TEMPLATES)) ?? false }
+
+/// Brings `views.blood` up to date. Returns whether it wasn't.
+priv fn write_views(folder: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(folder, VIEWS)
+    let code = views_of(folder)?
+    if old_views(folder)? == code { return false }
+    std.sys.Fs.write(path, std.bytes.of_str(code)) catch { e => fail unwritable(VIEWS, e) }
+    true
+}
+
+/// What is in `views.blood` now. Fails when someone wrote it, so that it is never lost.
+priv fn old_views(folder: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(folder, VIEWS)
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let old = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "could not read $VIEWS" } }
+    if old != "" && !old.starts_with(MARK) {
+        fail Problem { text: "$VIEWS was not made by this command, and would be overwritten. Give that file another name" }
+    }
+    old
+}
+
+/// Runs `spatter templates`.
+priv fn templates(check: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if !has_templates(".") { fail Problem { text: "there is no folder '$TEMPLATES' here" } }
+    if check {
+        if old_views(".")? != views_of(".")? { fail Problem { text: "$VIEWS is not up to date. Run 'spatter templates'" } }
+        say("$VIEWS is up to date")
+    } else if write_views(".")? { say("wrote $VIEWS") } else { say("$VIEWS was up to date") }
+}

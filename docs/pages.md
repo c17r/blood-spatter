@@ -74,6 +74,58 @@ Todos.Database, Site.Real, Site.Http.App, spatter.PublicFiles, spatter.Defaults
 
 Put some CSS in `public/site.css`, run `spatter dev`, and open http://127.0.0.1:8080. When you save a file, the browser shows the new version by itself.
 
+## Keep the HTML in files
+
+HTML can also live in files of its own, in the folder `templates`. Each file becomes a function: `templates/list.html` is `Views.list(..)`, and `templates/users/row.html` is `Views.users.row(..)`.
+
+What you write in them is what goes inside `html"""` in Blood. The first line says what the template takes. Leave it out when that is nothing.
+
+`templates/layout.html`:
+
+```html
+<!-- (title: str, body: html.Html) needs { spatter.Assets } -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>$title</title>
+  <link rel="stylesheet" href="${spatter.asset("/site.css")}">
+</head>
+<body><h1>$title</h1>$body</body>
+</html>
+```
+
+`templates/list.html`, which uses another template for each todo:
+
+```html
+<!-- (todos: Vec<Todo>) -->
+<ul>
+  ${[Views.row(t) for t in todos]}
+</ul>
+```
+
+`templates/row.html`:
+
+```html
+<!-- (todo: Todo) -->
+<li>${if todo.done { html"<s>${todo.title}</s>" } else { html"<a href='/list/${todo.id}'>${todo.title}</a>" }}</li>
+```
+
+A page then puts them together:
+
+```blood
+fn home() -> html.Html fails { DatabaseFailed } { Views.layout("Things to do", Views.list(Todos.all()?)) }
+```
+
+`spatter dev` turns the files into `views.blood` whenever you save one. Without it, run `spatter templates`.
+
+- **Keep `views.blood` in git**, because `blood build` and `blood test` need it and don't make it themselves. `spatter templates --check` fails when it is out of date, which is useful before a release.
+- **Mistakes stop the build**, like any other in Blood. The message names `views.blood`, where the line looks the same as in your template.
+- **"`todo` is not bound"**, or `todo.done`, usually means that the first line is missing or doesn't name `todo`.
+- **You can mix files and `html".."`.** Both give `html.Html`, so a page can call a template, and a template can call your own functions.
+- `$name` puts in a value, and `${..}` any Blood expression. Write `$$` for a `$` right before a name or `{`, for example in JavaScript, and `\\` for a `\`.
+- A name is made of lowercase letters, digits and `_`.
+
 ## What a page can answer
 
 | Return | For |
