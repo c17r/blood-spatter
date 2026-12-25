@@ -10,8 +10,9 @@ namespace spatter
 /// `@http.api(prefix: "/api")` on the service puts a path in front of all of them. The code
 /// comes from `http.Api`. `outputs` and `uses` therefore repeat what `http.Api` declares in the
 /// release spatter targets, and have to be updated with it. What spatter adds
-/// are the explanation of a refused JSON body (`validation.blood`), and the checks that
-/// `@spatter.auth` and `@spatter.limit` ask for (`guard_derive.blood`).
+/// are the explanation of a refused JSON body (`validation.blood`), the checks that `@spatter.auth`
+/// and `@spatter.limit` ask for (`guard_derive.blood`), and a description for [[Docs]]
+/// (`docs_derive.blood`).
 @deriver(
     spatter.derive_api,
     attr_owner: spatter.validation,
@@ -153,7 +154,19 @@ namespace spatter
         spatter.Limits,
         spatter.auth,
         spatter.limit,
+        spatter.docs,
+        spatter.internal.asks_description,
+        spatter.internal.choices,
+        spatter.internal.describe,
+        spatter.internal.describing,
+        spatter.internal.details,
+        spatter.internal.enum_type,
         spatter.internal.forbidden,
+        spatter.internal.input,
+        spatter.internal.object_type,
+        spatter.internal.ruled,
+        spatter.internal.status_of,
+        spatter.internal.with_details,
         spatter.internal.over_limit,
         spatter.internal.unauthorized,
         std.Option,

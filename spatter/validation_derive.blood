@@ -111,6 +111,32 @@ priv fn argument_of(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> Option<st
     .None
 }
 
+/// `ty` with the parameters of the generic type around it replaced by `args`: the `Vec<T>` in a
+/// `Page<Todo>` is a `Vec<Todo>`. A type this makes is added to `s` as well, where the rest of the
+/// walk looks types up. `s.types` has to start out as `b.types`.
+priv fn concrete(mut b: std.meta.Builder, mut s: std.meta.Schema, ty: std.meta.Ty, args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    if args.is_empty() { return ty }
+    let node = match s.types[ty.id].clone() {
+        .Param { index } => return if index.to_u64() < args.len() { args[index.to_u64()] } else { ty },
+        .Named { def, args: inner } => {
+            let all: Vec<std.meta.Ty> = []
+            for i in inner { all.push(concrete(mut b, mut s, i, args)) }
+            if [i for i in 0..all.len() if all[i].id != inner[i].id].is_empty() { return ty }
+            std.meta.TyNode.Named { def, args: all }
+        },
+        _ => return ty,
+    }
+    let made = std.meta.push_ty(mut b, node)
+    for i in s.types.len()..b.types.len() { s.types.push(b.types[i].clone()) }
+    made
+}
+
+/// The arguments of the generic type `ty`.
+priv fn arguments(s: std.meta.Schema, ty: std.meta.Ty) -> Vec<std.meta.Ty> {
+    let std.meta.TyNode.Named { def, args } = s.types[ty.id] else { return [] }
+    if args.len() > 0 { args.clone() } else { std.meta.def_info(s, def).type_args.clone() }
+}
+
 /// The runtime helpers and types generated code names.
 priv struct WalkUses {
     priv decode: std.meta.Def, priv refuse: std.meta.Def, priv cursor: std.meta.Def, priv child: std.meta.Def,
@@ -151,7 +177,7 @@ priv fn bind(mut b: std.meta.Builder, name: str) -> std.meta.Pat { std.meta.push
 pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         refuse_options(s)?
-        explain_bodies(s, guard_routes(s, http.derive_api(s))?)?
+        explain_bodies(s, guard_routes(s, document(s, http.derive_api(s))?)?)?
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }
@@ -178,6 +204,8 @@ priv fn explain_bodies(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.met
     let u = walk_uses(s)?
     let body_json = std.meta.declared_use(s, "http.internal.body_json")?
     let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let known = s.clone()
+    known.types = types.clone()
     for i in 0..exprs.len() {
         let std.meta.ExprNode.Propagate { value } = exprs[i] else { continue }
         let std.meta.ExprNode.Call { callee, type_args, args, .. } = exprs[value.id] else { continue }
@@ -196,7 +224,7 @@ priv fn explain_bodies(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.met
         let moved = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: body })
         let top = call(mut b, u.cursor, [], [req])
         let at = std.meta.str_lit(mut b, "")
-        let found = walk(mut b, s, u, ty, top, at, 0, [])?
+        let found = walk(mut b, mut known, u, ty, top, at, 0, [])?
         let noun = std.meta.str_lit(mut b, noun_of(s, ty, false))
         let refuse = call(mut b, u.refuse, [ty], [req, noun, found])
         let refused = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: refuse })
@@ -211,10 +239,10 @@ priv fn explain_bodies(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.met
 
 /// Everything invalid in `value`, a `ty` at path `at`: an expression of type `Vec<Invalid>`. Only
 /// objects and lists have anything to add to what their own field says.
-priv fn walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn walk(mut b: std.meta.Builder, mut s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
     if depth >= MAX_WALK { return list(mut b, []) }
-    if argument_of(s, ty, "std.Option") is .Some(inner) { return walk(mut b, s, u, inner, value, at, depth, seen)? }
-    if argument_of(s, ty, "std.Vec") is .Some(elem) { return walk_list(mut b, s, u, elem, value, at, depth, seen)? }
+    if argument_of(s, ty, "std.Option") is .Some(inner) { return walk(mut b, mut s, u, inner, value, at, depth, seen)? }
+    if argument_of(s, ty, "std.Vec") is .Some(elem) { return walk_list(mut b, mut s, u, elem, value, at, depth, seen)? }
     let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return list(mut b, []) }
     if seen.contains(def.id) { return list(mut b, []) }
     let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return list(mut b, []) }
@@ -224,10 +252,12 @@ priv fn walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.m
     let here = "value_${b.exprs.len()}"
     let path = "at_${b.exprs.len()}"
     let checks: Vec<std.meta.Expr> = []
+    let args = arguments(s, ty)
     for f in fields {
         if f.private { continue }
-        let optional = argument_of(s, f.ty, "std.Option")
-        let plain = optional ?? f.ty
+        let field_ty = concrete(mut b, mut s, f.ty, args)
+        let optional = argument_of(s, field_ty, "std.Option")
+        let plain = optional ?? field_ty
         let refined = f.refined.clone()
         if refined is .None { if s.types[plain.id] is .Named { def: d, .. } { if std.meta.def_info(s, d).shape is .Refined { refined: r } { refined = .Some(r.clone()) } } }
         let base = match refined { .Some(r) => r.base, .None => plain }
@@ -252,7 +282,7 @@ priv fn walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.m
             std.meta.FieldInit { name: "required", value: required_e },
             std.meta.FieldInit { name: "message", value: message_e },
         ] })
-        let below = field_walk(mut b, s, u, ty, plain, f.name, here, path, depth, within)?
+        let below = field_walk(mut b, mut s, u, ty, plain, f.name, here, path, depth, within)?
         let value_l = std.meta.local(mut b, here)
         let at_l = std.meta.local(mut b, path)
         let name = std.meta.str_lit(mut b, f.name)
@@ -274,7 +304,7 @@ priv fn walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.m
 }
 
 /// The walk into field `name` of the `ty` in local `here`, whose path is in local `path`.
-priv fn field_walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, plain: std.meta.Ty, name: str, here: str, path: str, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn field_walk(mut b: std.meta.Builder, mut s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, plain: std.meta.Ty, name: str, here: str, path: str, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
     let value_l = std.meta.local(mut b, here)
     let at_l = std.meta.local(mut b, path)
     let name_e = std.meta.str_lit(mut b, name)
@@ -283,18 +313,18 @@ priv fn field_walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty:
     let key2 = call(mut b, u.key, [ty], [name_e2])
     let value = call(mut b, u.child, [], [value_l, key])
     let at = call(mut b, u.path, [], [at_l, key2])
-    walk(mut b, s, u, plain, value, at, depth + 1, seen)?
+    walk(mut b, mut s, u, plain, value, at, depth + 1, seen)?
 }
 
 /// `let found = []; for item in elements<elem>(value, at) { gather(mut found, item, <walk of item>) }; found`
-priv fn walk_list(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, elem: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn walk_list(mut b: std.meta.Builder, mut s: std.meta.Schema, u: WalkUses, elem: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
     let item = "item_${b.exprs.len()}"
     let found = "found_${b.exprs.len()}"
     let item_l = std.meta.local(mut b, item)
     let item_l2 = std.meta.local(mut b, item)
     let item_value = call(mut b, u.element_value, [], [item_l])
     let item_path = call(mut b, u.element_path, [], [item_l2])
-    let inner = walk(mut b, s, u, elem, item_value, item_path, depth + 1, seen)?
+    let inner = walk(mut b, mut s, u, elem, item_value, item_path, depth + 1, seen)?
     let found_l = std.meta.local(mut b, found)
     let item_l3 = std.meta.local(mut b, item)
     let gather = std.meta.push_expr(mut b, std.meta.ExprNode.Call {

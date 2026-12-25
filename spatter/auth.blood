@@ -132,7 +132,7 @@ priv fn handle_as(caller: Option<Caller>, mut req: http.Request) -> http.Respons
 pub layer ReadToken: http.App needs { http.App, AppState, std.sys.Clock } {
     /// Runs before the app takes requests.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        AppState.use_secret()
+        AppState.note("token")
         http.App.routes(mut b)?
     }
 
@@ -185,7 +185,7 @@ pub layer Auth.Cookies.Signed: Auth.Cookies needs { AppState, std.sys.Clock } {
 pub layer ReadCookie: http.App needs { http.App, AppState, std.sys.Clock } {
     /// Runs before the app takes requests.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        AppState.use_secret()
+        AppState.note("cookie")
         http.App.routes(mut b)?
     }
 

@@ -1,0 +1,198 @@
+/// The description of an API, and who gets to see it.
+namespace spatter
+
+pub type DocTitle = str where self.len() > 0 && self.len() <= 80
+pub type DocStars = u8 where 1 <= self && self <= 5
+pub type DocHandle = str where self.starts_with("@")
+
+@derive(std.Json, http.ParamValue, Copy)
+pub enum DocSort { Newest, MostLiked }
+
+@derive(std.Json)
+pub struct DocAuthor { pub name: str, pub friends: Vec<DocAuthor> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DocPost {
+    @spatter.validation(message: "Give it a title") pub main_title: DocTitle,
+    pub stars: DocStars,
+    pub author: DocAuthor,
+    pub sorted: DocSort,
+    pub handle: DocHandle,
+    pub note: Option<str>,
+    pub tags: Vec<str> = [],
+    pub counts: std.Map<str, u32> = std.Map.new<str, u32>(),
+}
+
+@derive(std.Json)
+pub struct DocPage<T> { pub items: Vec<T>, pub next: Option<u64> }
+
+@derive(http.Query)
+pub struct DocFilter { pub limit: u64 = 10, pub word: Option<str> = .None }
+
+@derive(Copy)
+pub struct DocGone {}
+impl http.Status for DocGone { fn status(e: Self) -> u16 { 410 } }
+
+/// Comments on a post.
+@derive(spatter.Api)
+pub service DocComments {
+    @http.get(path: "/{comment}")
+    fn show(comment: u64) -> str
+}
+
+/// Posts and "quotes".
+@derive(spatter.Api)
+@http.api(prefix: "/api")
+pub service DocPosts {
+    /// One post.
+    ///
+    /// With everything in it.
+    @http.get(path: "/posts/{id}")
+    fn show(id: u64) -> DocPost fails { std.NotFound, DocGone }
+
+    @http.get(path: "/posts")
+    @http.query_params(sort: "order")
+    @http.query_struct(filter)
+    fn all(sort: Option<DocSort>, filter: DocFilter) -> DocPage<DocPost>
+
+    @http.post(path: "/posts", status: 201)
+    @http.body(post)
+    @spatter.auth(role: "writer")
+    @spatter.limit(per_minute: 5)
+    fn add(post: DocPost) -> DocPost
+
+    @http.delete(path: "/posts/{id}")
+    @spatter.auth
+    fn remove(id: u64) -> ()
+
+    @http.get(path: "/secret")
+    @spatter.docs(hidden: true)
+    fn secret() -> str
+
+    @http.get(path: "/files/*rest")
+    fn file(rest: str) -> Vec<u8>
+
+    @http.mount(path: "/posts/{id}/comments")
+    fn comments(id: u64, mut r: http.At<DocComments.Routes>) -> http.Response
+}
+
+/// The JSON at `path`, whose parts have `>` between them, as text.
+priv fn at(doc: str, path: str) -> str {
+    let value = std.json.decode<std.json.Value>(doc) catch { _ => return "not JSON" }
+    for part in path.split(">") {
+        value = value.get(part) catch { _ => return "" }
+    }
+    std.json.encode(value)
+}
+
+priv fn sample() -> str {
+    let b = http.RouterBuilder.new()
+    try {
+        b.push_prefix(DESCRIBE)?
+        spatter.internal.describe<DocPosts.Routes>(mut b)?
+    } catch { _ => return "failed" }
+    openapi_of(read_description(b.current_prefix().to_owned()), ApiInfo { title: "Posts", version: "2.0", token: true, cookie: false })
+}
+
+priv const POSTS: str = "paths>/api/posts"
+priv const POST: str = "paths>/api/posts/{id}"
+priv const SCHEMAS: str = "components>schemas"
+
+test "endpoints are described by their comments" {
+    let doc = sample()
+    assert at(doc, "openapi") == "\"3.1.0\""
+    assert at(doc, "info") == r#"{"title":"Posts","version":"2.0"}"#
+    assert at(doc, "tags") == r#"[{"name":"DocPosts","description":"Posts and \"quotes\"."},{"name":"DocComments","description":"Comments on a post."}]"#
+    assert at(doc, "$POST>get>summary") == "\"One post.\""
+    assert at(doc, "$POST>get>description") == "\"With everything in it.\""
+    assert at(doc, "$POST>get>operationId") == "\"DocPosts.show\""
+}
+
+test "fields go by their JSON names and carry their rules" {
+    let fields = "$SCHEMAS>DocPost>properties"
+    let doc = sample()
+    assert at(doc, "$fields>mainTitle") == r#"{"type":"string","description":"Give it a title","minLength":1,"maxLength":80}"#
+    assert at(doc, "$fields>stars") == r#"{"type":"integer","minimum":1,"maximum":5}"#
+    assert at(doc, "$fields>handle") == r#"{"type":"string","description":"Has a rule of its own."}"#
+    assert at(doc, "$fields>note") == r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#
+    assert at(doc, "$fields>counts") == r#"{"type":"object","additionalProperties":{"type":"integer","minimum":0}}"#
+    assert at(doc, "$SCHEMAS>DocPost>required") == r#"["mainTitle","stars","author","sorted","handle"]"#
+}
+
+test "types refer to each other, also to themselves and to what a generic one holds" {
+    let doc = sample()
+    assert at(doc, "$SCHEMAS>DocAuthor>properties>friends>items") == r##"{"$$ref":"#/components/schemas/DocAuthor"}"##.replace("$$$$", "$$")
+    assert at(doc, "$SCHEMAS>DocPage_DocPost>properties>items>items").contains("schemas/DocPost\"")
+    assert at(doc, "$SCHEMAS>DocSort>enum") == r#"["Newest","MostLiked"]"#
+}
+
+test "inputs are listed with their place" {
+    let doc = sample()
+    let all = at(doc, "$POSTS>get>parameters")
+    assert all.contains(r#"{"name":"order","in":"query","required":false,"schema":{"type":"string","enum":["#)
+    assert all.contains(r#"{"name":"limit","in":"query","required":false"#)
+    assert all.contains(r#"{"name":"word","in":"query","required":false"#)
+    assert at(doc, "paths>/api/files/{rest}>get>parameters").contains("\"x-rest\":true")
+}
+
+test "a mounted service keeps the parameters of its path" {
+    let all = at(sample(), "paths>/api/posts/{id}/comments/{comment}>get>parameters")
+    assert all.contains("\"name\":\"id\"") && all.contains("\"name\":\"comment\"")
+}
+
+test "answers include every error" {
+    let doc = sample()
+    let show = at(doc, "$POST>get>responses")
+    assert show.contains("\"200\"") && show.contains("\"400\"") && show.contains("\"404\"") && show.contains("\"410\"")
+    assert !show.contains("\"401\"") && !show.contains("\"422\"")
+    let add = at(doc, "$POSTS>post>responses")
+    assert add.contains("\"201\"") && add.contains("\"401\"") && add.contains("\"403\"") && add.contains("\"422\"") && add.contains("\"429\"")
+}
+
+test "protected endpoints say who may use them" {
+    let doc = sample()
+    assert at(doc, "$POSTS>post>x-auth") == r#"{"roles":["writer"],"policy":false}"#
+    assert at(doc, "$POSTS>post>security") == r#"[{"token":[]}]"#
+    assert at(doc, "$POSTS>post>description").contains("the role writer")
+    assert at(doc, "$POST>get>security") == ""
+}
+
+test "a hidden endpoint is left out" { assert !sample().contains("secret") }
+
+test "asking for the contract says nothing about docs" {
+    let all = DocPosts.contract()
+    assert std.text.join(all.endpoints[0].errors, " ") == "DocGone NotFound"
+    assert all.endpoints[0].path == "/api/posts/{id}"
+}
+
+@derive(spatter.Api)
+pub service DocOpen {
+    @http.get(path: "/hello")
+    fn hello() -> str
+}
+priv layer DocOpen.Fake: DocOpen { fn hello() -> str { "hello" } }
+
+priv fn text_of(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
+
+test "docs are off unless switched on" {
+    provide { DocOpen.Fake, DocOpen.App, spatter.Defaults } {
+        assert http.call(.Get, "/openapi.json").status == 404
+        assert http.call(.Get, "/docs").status == 404
+        AppState.configure(AppOptions { docs: true })
+        assert http.call(.Get, "/docs").status == 200
+        assert http.call(.Get, "/docs/page.js").status == 200
+        assert http.call(.Get, "/docs/other").status == 404
+        assert http.call(.Post, "/docs").status == 404
+        assert http.call(.Get, "/hello").status == 200
+    }
+}
+
+test "an app without users has docs without users" {
+    provide { DocOpen.Fake, DocOpen.App, spatter.Defaults } {
+        AppState.configure(AppOptions { docs: true })
+        let doc = text_of(http.call(.Get, "/openapi.json"))
+        assert at(doc, "paths>/hello>get>responses>200>description") == "\"OK\""
+        assert !doc.contains("auth") && !doc.contains("ecurity") && !doc.contains("signed") && !doc.contains("401")
+    }
+}

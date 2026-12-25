@@ -51,6 +51,15 @@ pub struct Settings {
     /// Only set this when all requests come through that proxy.
     @config.Config(key: "limit.address_header")
     pub address_header: str = "",
+    /// Whether `/docs` and `/openapi.json` answer. Without this, only in development.
+    @config.Config(key: "docs.enabled")
+    pub docs_enabled: Option<bool> = .None,
+    /// Name of the API in its docs.
+    @config.Config(key: "docs.title")
+    pub docs_title: str = "API",
+    /// Version of the API in its docs.
+    @config.Config(key: "docs.version")
+    pub docs_version: str = "1.0.0",
 }
 
 /// Name of the environment this app runs in: `SPATTER_ENV`, or `production` when it isn't set.

@@ -1,0 +1,414 @@
+/// Describes an app's API: `/openapi.json` for tools, and `/docs` for people.
+///
+/// Covers [[docs]], [[Docs]].
+namespace spatter
+
+/// Says how an endpoint shows up in the docs. `@spatter.docs(hidden: true)` leaves it out. It
+/// still answers requests.
+pub trait docs {}
+
+/// Where [[Docs]] answers.
+pub const DOCS_PATH: str = "/docs"
+pub const OPENAPI_PATH: str = "/openapi.json"
+
+/// A prefix no app uses. [[Docs]] puts it on a router builder to ask [[spatter.Api]] for a
+/// description in place of routes. The answer comes back in the same prefix, so nothing has to be
+/// shared between the two, and an app without [[Docs]] pays nothing.
+priv const DESCRIBE: str = "/.spatter.describe"
+
+/// One input of an endpoint. `arg` is the parameter of the operation it belongs to, and `schema`
+/// is JSON.
+@derive(std.Json)
+pub struct spatter.internal.InputDoc { pub arg: str, pub name: str, pub schema: str, pub required: bool }
+
+/// A type with a name, under the key other schemas refer to it by.
+@derive(std.Json)
+pub struct spatter.internal.TypeDoc { pub key: str, pub name: str, pub schema: str }
+
+/// What `http`'s own contract doesn't say about an endpoint.
+@derive(std.Json)
+priv struct Details {
+    pub service: str, pub service_doc: str, pub doc: str,
+    pub signed_in: bool, pub roles: Vec<str>, pub policy: bool, pub per_minute: u64, pub hidden: bool,
+    pub inputs: Vec<spatter.internal.InputDoc>, pub kind: str, pub response: str, pub errors: Vec<u16>,
+    pub types: Vec<spatter.internal.TypeDoc>,
+}
+
+@derive(std.Json)
+priv struct Input { pub arg: str, pub name: str, pub place: str, pub required: bool }
+
+/// An endpoint, as it travels from [[spatter.Api]] to [[Docs]].
+@derive(std.Json)
+priv struct Described {
+    pub op: str, pub method: str, pub path: str, pub status: u16, pub summary: str, pub inputs: Vec<Input>,
+    pub details: Option<Details>,
+}
+
+/// Whether `prefix` asks for a description.
+pub fn spatter.internal.describing(prefix: str) -> bool { prefix.starts_with(DESCRIBE) }
+
+/// Whether `b` asks for a description in place of routes.
+pub fn spatter.internal.asks_description(b: http.RouterBuilder) -> bool { spatter.internal.describing(b.current_prefix().to_owned()) }
+
+/// Adds `details` to what the contract of an endpoint carries. Only while describing.
+pub fn spatter.internal.with_details(errors: Vec<str>, details: str) -> Vec<str> {
+    if details == "" { return errors.clone() }
+    [details.clone()]
+}
+
+pub fn spatter.internal.input(arg: str, name: str, schema: str, required: bool) -> spatter.internal.InputDoc {
+    spatter.internal.InputDoc { arg: arg.clone(), name: name.clone(), schema: schema.clone(), required }
+}
+
+pub fn spatter.internal.details(
+    service: str, service_doc: str, doc: str, signed_in: bool, roles: Vec<str>, policy: bool, per_minute: u64, hidden: bool,
+    inputs: Vec<spatter.internal.InputDoc>, kind: str, response: str, errors: Vec<u16>, types: Vec<spatter.internal.TypeDoc>,
+) -> str {
+    std.json.encode(Details {
+        service: service.clone(), service_doc: service_doc.clone(), doc: doc.clone(),
+        signed_in, roles: roles.clone(), policy, per_minute, hidden,
+        inputs: inputs.clone(),
+        kind: kind.clone(), response: response.clone(), errors: errors.clone(),
+        types: types.clone(),
+    })
+}
+
+/// Adds a rule that has no text a derive could read to `schema`: the lengths it accepts, for a
+/// text, and otherwise only that there is one. `B` is the type without the rule.
+pub fn spatter.internal.ruled<B: std.Json>(schema: str, holds: fn(B) -> bool) -> str {
+    let more = ",\"description\":\"Has a rule of its own.\""
+    if schema.starts_with("{\"type\":\"string\"") {
+        if accepted_lengths<B>(holds) is .Some((low, high)) {
+            more = if low > 0 { ",\"minLength\":$low" } else { "" }
+            if high is .Some(h) { more.push(",\"maxLength\":$h") }
+        }
+    }
+    // A message written for the field says it better.
+    if schema.contains(",\"description\":") && more.contains(",\"description\":") { return schema.clone() }
+    "${schema[0..schema.len() - 1]}$more}"
+}
+
+/// The status an error is answered with.
+pub fn spatter.internal.status_of<E: http.Status>(e: E) -> u16 { http.status_of<E>(e) }
+
+/// Describes the struct `T`. Its fields go by the names they have in JSON.
+pub fn spatter.internal.object_type<T: std.Json>(key: str, name: str, fields: Vec<spatter.internal.InputDoc>) -> spatter.internal.TypeDoc {
+    let schema = "{}"
+    if is_record<T>() {
+        let properties: Vec<str> = []
+        let required: Vec<str> = []
+        let missing = false
+        for f in fields {
+            let .Some(found) = key_for<T>(f.name) else { missing = true; continue }
+            properties.push("${std.json.encode(found)}:${f.schema}")
+            if f.required { required.push(std.json.encode(found)) }
+        }
+        schema = "{\"type\":\"object\""
+        if missing { schema.push(",\"description\":\"Has more fields, which this description can't name.\"") }
+        schema.push(",\"properties\":{${std.text.join(properties, ",")}}")
+        if required.len() > 0 { schema.push(",\"required\":[${std.text.join(required, ",")}]") }
+        schema.push("}")
+    }
+    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema }
+}
+
+priv fn choices_schema(names: str, accepts: |str| -> bool) -> str {
+    let out: Vec<str> = []
+    for name in names.split(",") {
+        let found = ""
+        for n in spellings(name) { if found == "" && accepts(n) { found = n.clone() } }
+        if found == "" { return "{}" }
+        out.push(std.json.encode(found))
+    }
+    "{\"type\":\"string\",\"enum\":[${std.text.join(out, ",")}]}"
+}
+
+/// Describes the enum `E`, whose variants hold nothing, with the names it has in JSON.
+pub fn spatter.internal.enum_type<E: std.Json>(key: str, name: str, names: str) -> spatter.internal.TypeDoc {
+    let schema = choices_schema(names, { n => accepts<E>(std.bytes.of_str(std.json.encode(n))) })
+    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema }
+}
+
+/// The schema of the enum `E` in a path, query, header or cookie.
+pub fn spatter.internal.choices<E: http.ParamValue>(names: str) -> str {
+    choices_schema(names, { n => try { let _ = http.ParamValue.from_param<E>(n)?; true } catch { http.ParamError.InvalidValue { .. } => false, http.ParamError.Overflow { .. } => false, http.ParamError.MalformedEscape { .. } => false } })
+}
+
+priv fn place_of(at: http.ParamIn) -> str {
+    match at { .Path => "path", .Query => "query", .Header => "header", .Cookie => "cookie", .Body => "body", .Form => "form", .RawBody => "raw" }
+}
+
+/// Answers [[Docs]] with every endpoint of `R`, also those of the services it mounts.
+pub fn spatter.internal.describe<R: http.ApiTable>(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let found: Vec<http.EndpointContract> = []
+    R.push_endpoints(DESCRIBE, mut found)
+    let out: Vec<Described> = []
+    for e in found {
+        let details: Option<Details> = if e.errors.len() == 1 && e.errors[0].starts_with("{") {
+            try { .Some(std.json.decode<Details>(e.errors[0])?) } catch { std.json.Bad { .. } => .None }
+        } else { .None }
+        let path = e.path[DESCRIBE.len()..e.path.len()].clone()
+        out.push(Described {
+            op: e.operation.clone(), method: std.text.lower(http.method_name(e.method)), path: if path == "" { "/" } else { path },
+            status: e.status, summary: e.summary.clone(),
+            inputs: [Input { arg: p.name.clone(), name: p.wire_name.clone(), place: place_of(p.location), required: p.required } for p in e.params],
+            details,
+        })
+    }
+    b.push_prefix("/${std.enc.hex_str(std.bytes.of_str(std.json.encode(out)))}")?
+}
+
+/// Every endpoint of the app.
+priv fn described() -> Vec<Described> needs { http.App } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    b.push_prefix(DESCRIBE)?
+    http.App.routes(mut b)?
+    read_description(b.current_prefix().to_owned())
+}
+
+/// The endpoints in the prefix [[spatter.internal.describe]] left.
+priv fn read_description(answer: str) -> Vec<Described> {
+    if answer.len() <= DESCRIBE.len() + 1 { return [] }
+    let hex = answer[DESCRIBE.len() + 1..answer.len()].clone()
+    let bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return [] }
+    std.json.decode_bytes<Vec<Described>>(bytes) catch { std.json.Bad { .. } => [] }
+}
+
+/// What [[openapi_of]] can't learn from the endpoints.
+priv struct ApiInfo { priv title: str, priv version: str, priv token: bool, priv cookie: bool }
+
+priv fn quoted_key(key: str) -> str { "\"#/components/schemas/$key\"" }
+
+/// `*rest` at the end of a path is `{rest}` in OpenAPI.
+priv fn openapi_path(path: str) -> str {
+    let parts = [if p.starts_with("*") { "{${p[1..p.len()]}}" } else { p.clone() } for p in path.split("/")]
+    std.text.join(parts, "/")
+}
+
+priv fn json_response(description: str, media: str, schema: str) -> str {
+    let content = if media == "" { "" } else { ",\"content\":{\"$media\":{\"schema\":$schema}}" }
+    "{\"description\":${std.json.encode(description)}$content}"
+}
+
+priv fn sentence(d: Details) -> str {
+    if !d.signed_in { return "" }
+    if d.roles.is_empty() { return if d.policy { "For signed-in callers who pass a check of the app's own." } else { "For signed-in callers." } }
+    let last = if d.policy { ", who also pass a check of the app's own" } else { "" }
+    "For signed-in callers with the role ${std.text.join(d.roles, " and ")}$last."
+}
+
+/// One endpoint as an OpenAPI operation.
+priv fn operation(e: Described, d: Details, id: str, info: ApiInfo) -> str {
+    let out = "{\"operationId\":${std.json.encode(id)}"
+    if d.service != "" { out.push(",\"tags\":[${std.json.encode(d.service)}]") }
+    if e.summary != "" { out.push(",\"summary\":${std.json.encode(e.summary)}") }
+
+    let notes: Vec<str> = []
+    let doc = d.doc.trim().clone()
+    // The summary is the first line.
+    if doc.starts_with(e.summary) { doc = doc[e.summary.len()..doc.len()].trim().clone() }
+    if doc != "" { notes.push(doc.clone()) }
+    let who = sentence(d)
+    if who != "" { notes.push(who) }
+    if d.per_minute > 0 { notes.push(if d.per_minute == 1 { "Once a minute per caller." } else { "At most ${d.per_minute} times a minute per caller." }) }
+    if notes.len() > 0 { out.push(",\"description\":${std.json.encode(std.text.join(notes, "\n\n"))}") }
+
+    let parameters: Vec<str> = []
+    let fields: Vec<str> = []
+    let needed: Vec<str> = []
+    let body = ""
+    let can_misread = false
+    let has_json = false
+    let named: Vec<str> = []
+    for i in e.inputs {
+        let known = [k.clone() for k in d.inputs if k.arg == i.arg]
+        match i.place {
+            "body" => {
+                has_json = true
+                let schema = if known.len() > 0 { known[0].schema.clone() } else { "{}" }
+                body = "\"application/json\":{\"schema\":$schema}"
+            },
+            "form" => {
+                can_misread = true
+                for k in known {
+                    fields.push("${std.json.encode(k.name)}:${k.schema}")
+                    if k.required { needed.push(std.json.encode(k.name)) }
+                }
+                let required = if needed.is_empty() { "" } else { ",\"required\":[${std.text.join(needed, ",")}]" }
+                body = "\"application/x-www-form-urlencoded\":{\"schema\":{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}}$required}}"
+            },
+            "raw" => if body == "" { body = "\"application/octet-stream\":{}" },
+            place => {
+                // A struct of query parameters has several, and each has its own name.
+                let several = known.len() > 1 || (known.len() == 1 && known[0].name != "")
+                for n in 0..(if known.is_empty() { 1u64 } else { known.len() }) {
+                    let schema = if known.is_empty() { "{}" } else { known[n].schema.clone() }
+                    let name = if several { known[n].name.clone() } else { i.name.clone() }
+                    let required = place == "path" || (if several { known[n].required } else { i.required })
+                    if place != "path" || schema != "{\"type\":\"string\"}" { can_misread = true }
+                    // Tells the docs page to leave slashes as they are.
+                    let rest = if place == "path" && e.path.ends_with("/*$name") { ",\"x-rest\":true" } else { "" }
+                    if place == "path" { named.push(name.clone()) }
+                    parameters.push("{\"name\":${std.json.encode(name)},\"in\":\"$place\",\"required\":$required,\"schema\":$schema$rest}")
+                }
+            },
+        }
+    }
+    // Those of the path a service is mounted at belong to the service above it.
+    for part in openapi_path(e.path).split("{") {
+        let name = part.split("}")[0].clone()
+        if !part.contains("}") || named.contains(name) { continue }
+        parameters.push("{\"name\":${std.json.encode(name)},\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}")
+    }
+    if parameters.len() > 0 { out.push(",\"parameters\":[${std.text.join(parameters, ",")}]") }
+    if body != "" { out.push(",\"requestBody\":{\"required\":true,\"content\":{$body}}") }
+
+    let ok = http.reason(e.status)
+    let answers: Vec<str> = ["\"${e.status}\":${match d.kind {
+        "json" => json_response(ok, "application/json", d.response),
+        "text" => json_response(ok, "text/plain", "{\"type\":\"string\"}"),
+        "bytes" => json_response(ok, "application/octet-stream", "{}"),
+        _ => json_response(ok, "", ""),
+    }}"]
+    let statuses = d.errors.clone()
+    if can_misread { statuses.push(400) }
+    if has_json { statuses.push(422) }
+    if d.signed_in { statuses.push(401) }
+    if d.roles.len() > 0 || d.policy { statuses.push(403) }
+    if d.per_minute > 0 { statuses.push(429) }
+    statuses.sort()
+    let last = e.status
+    for status in statuses {
+        if status == last || status == e.status { continue }
+        last = status
+        let problem = if status == 422 && has_json { "spatter.InvalidBody" } else { "spatter.Problem" }
+        let schema = "{\"$$ref\":${quoted_key(problem)}}"
+        if status == 0 { answers.push("\"default\":${json_response("Error", "application/problem+json", schema)}") } else {
+            answers.push("\"$status\":${json_response(http.reason(status), "application/problem+json", schema)}")
+        }
+    }
+    out.push(",\"responses\":{${std.text.join(answers, ",")}}")
+
+    if d.signed_in {
+        let ways: Vec<str> = []
+        if info.token { ways.push("{\"token\":[]}") }
+        if info.cookie { ways.push("{\"cookie\":[]}") }
+        if ways.len() > 0 { out.push(",\"security\":[${std.text.join(ways, ",")}]") }
+        out.push(",\"x-auth\":{\"roles\":${std.json.encode(d.roles)},\"policy\":${d.policy}}")
+    }
+    if d.per_minute > 0 { out.push(",\"x-limit-per-minute\":${d.per_minute}") }
+    out.push("}")
+    out
+}
+
+priv const PROBLEM_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"integer"},"detail":{"type":"string"}}}"#
+priv const INVALID_BODY_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"integer"},"detail":{"type":"string"},"errors":{"type":"object","description":"What is wrong, by field.","additionalProperties":{"type":"array","items":{"type":"string"}}}}}"#
+
+priv fn no_details() -> Details {
+    Details {
+        service: "", service_doc: "", doc: "", signed_in: false, roles: [], policy: false, per_minute: 0, hidden: false,
+        inputs: [], kind: "", response: "", errors: [], types: [],
+    }
+}
+
+/// `endpoints` as an OpenAPI 3.1 document.
+priv fn openapi_of(endpoints: Vec<Described>, info: ApiInfo) -> str {
+    let types: Vec<(str, str, str)> = [
+        ("spatter.Problem", "Problem", PROBLEM_SCHEMA), ("spatter.InvalidBody", "InvalidBody", INVALID_BODY_SCHEMA),
+    ]
+    let tags: Vec<(str, str)> = []
+    let ids: Vec<str> = []
+    let paths: Vec<(str, Vec<str>)> = []
+    let protected = false
+    for e in endpoints {
+        let d = match e.details { .Some(found) => found.clone(), .None => no_details() }
+        if d.hidden { continue }
+        if d.signed_in { protected = true }
+        for t in d.types { if !types.any({ known => known.0 == t.key }) { types.push((t.key.clone(), t.name.clone(), t.schema.clone())) } }
+        if d.service != "" && !tags.any({ t => t.0 == d.service }) { tags.push((d.service.clone(), d.service_doc.trim().clone())) }
+        let base = if d.service == "" { e.op.clone() } else { "${d.service}.${e.op}" }
+        let id = base.clone()
+        let n: u64 = 1
+        while ids.contains(id) { n += 1; id = "${base}_$n" }
+        ids.push(id.clone())
+        // OpenAPI 3.1 has no place for other methods.
+        let method = match e.method { "connect" | "query" => "x-${e.method}", m => m.clone() }
+        let entry = "\"$method\":${operation(e, d, id, info)}"
+        let path = openapi_path(e.path)
+        let at = [i for i in 0..paths.len() if paths[i].0 == path]
+        if at.is_empty() { paths.push((path, [entry])) } else { paths[at[0]].1.push(entry) }
+    }
+
+    let out = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${std.json.encode(info.title)},\"version\":${std.json.encode(info.version)}}"
+    let groups = [
+        (if t.1 == "" { "{\"name\":${std.json.encode(t.0)}}" } else { "{\"name\":${std.json.encode(t.0)},\"description\":${std.json.encode(t.1)}}" }) for t in tags
+    ]
+    if groups.len() > 0 { out.push(",\"tags\":[${std.text.join(groups, ",")}]") }
+    let all = ["${std.json.encode(p.0)}:{${std.text.join(p.1, ",")}}" for p in paths]
+    out.push(",\"paths\":{${std.text.join(all, ",")}}")
+
+    // A type goes by its short name when no other type has the same.
+    let used: Vec<(str, str, str)> = []
+    let schemas = ""
+    for t in types {
+        let name = if types.filter({ other => other.1 == t.1 }).len() == 1 { t.1.clone() } else { t.0.clone() }
+        used.push((t.0.clone(), name, t.2.clone()))
+    }
+    for t in used {
+        if schemas != "" { schemas.push(",") }
+        schemas.push("${std.json.encode(t.1)}:${t.2}")
+    }
+    out.push(",\"components\":{\"schemas\":{$schemas}")
+    if protected && (info.token || info.cookie) {
+        let ways: Vec<str> = []
+        if info.token { ways.push(r#""token":{"type":"http","scheme":"bearer"}"#) }
+        if info.cookie { ways.push("\"cookie\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"$SIGN_IN_COOKIE\"}") }
+        out.push(",\"securitySchemes\":{${std.text.join(ways, ",")}}")
+    }
+    out.push("}}")
+    for t in used { if t.0 != t.1 { out = out.replace(quoted_key(t.0), quoted_key(t.1)) } }
+    out
+}
+
+/// Only what the app itself serves may run on the page or be reached from it.
+priv const DOCS_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn page_part(kind: str, text: str) -> http.Response {
+    http.Response.ok(text.clone()).with_header("Content-Type", kind).with_header("Cache-Control", "no-cache")
+}
+
+/// Answers `/openapi.json` and `/docs` while `docs.enabled` is on, as it is in development. A
+/// route of the app's own at the same path wins.
+pub layer Docs: http.App needs { http.App, AppState } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        AppState.note("docs")
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404
+        if !asks { return http.App.handle(mut req) }
+        let path = path_of(req)
+        if path != OPENAPI_PATH && path != DOCS_PATH && !path.starts_with("$DOCS_PATH/") { return http.App.handle(mut req) }
+        let options = AppState.options()
+        if !options.docs { return http.App.handle(mut req) }
+        match path {
+            "/openapi.json" => {
+                let text = AppState.openapi()
+                if text == "" {
+                    let endpoints = described() catch { _ => return http.Response.status_problem(500) }
+                    text = openapi_of(endpoints, ApiInfo {
+                        title: options.docs_title.clone(), version: options.docs_version.clone(),
+                        token: AppState.noted("token"), cookie: AppState.noted("cookie"),
+                    })
+                    AppState.set_openapi(text)
+                }
+                page_part("application/json", text)
+            },
+            "/docs" => page_part("text/html; charset=utf-8", DOCS_HTML).with_header("Content-Security-Policy", DOCS_POLICY),
+            "/docs/page.js" => page_part("text/javascript; charset=utf-8", DOCS_SCRIPT),
+            "/docs/page.css" => page_part("text/css; charset=utf-8", DOCS_STYLE),
+            _ => http.App.handle(mut req),
+        }
+    }
+}

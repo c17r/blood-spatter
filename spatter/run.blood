@@ -43,11 +43,15 @@ pub fn run() needs {
         address_header: settings.address_header.clone(),
         cors_origins: list_setting(all, "cors.origins"),
         cors_credentials: settings.cors_credentials,
+        docs: settings.docs_enabled ?? is_development(),
+        docs_title: settings.docs_title.clone(),
+        docs_version: settings.docs_version.clone(),
     }
     // Lets the layers say what they need, and finds conflicting routes before the port is open.
     let probe = http.RouterBuilder.new()
     http.App.routes(mut probe)?
-    let problem = if AppState.uses_secret() { sign_in_problem(options) } else { "" }
+    let _ = probe.compile()?
+    let problem = if AppState.noted("token") || AppState.noted("cookie") { sign_in_problem(options) } else { "" }
     if problem == "" { problem = cors_problem(options) }
     if problem != "" { fail refuse(problem) }
     AppState.configure(options)
@@ -68,6 +72,7 @@ pub fn run() needs {
 
     let env = environment()
     std.Log.log(.Info, "spatter", "listening on http://$at", [.Str("environment", env)])
+    if AppState.noted("docs") && AppState.options().docs { std.Log.log(.Info, "spatter", "API docs at http://$at$DOCS_PATH") }
     let serving = http.ServeOptions {
         addr,
         config: http.Config { max_body: settings.max_body },

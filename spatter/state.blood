@@ -21,6 +21,9 @@ pub struct AppOptions {
     pub address_header: str = "",
     pub cors_origins: Vec<str> = [],
     pub cors_credentials: bool = false,
+    pub docs: bool = false,
+    pub docs_title: str = "API",
+    pub docs_version: str = "1.0.0",
 }
 
 /// Who sent the request being handled, and the settings. One request is handled at a time, and
@@ -33,16 +36,20 @@ pub shareable service AppState default AppState.Memory {
     fn take_cookie() -> str
     fn options() -> AppOptions
     fn configure(options: AppOptions) -> ()
-    /// Says that the app signs people in, so that [[run]] insists on a secret.
-    fn use_secret() -> ()
-    fn uses_secret() -> bool
+    /// Says that the app has a layer: `token` or `cookie` for signing in, or `docs`. [[run]] then
+    /// knows what to insist on.
+    fn note(layer: str) -> ()
+    fn noted(layer: str) -> bool
+    /// The OpenAPI document, or `""` until someone has asked for it.
+    fn openapi() -> str
+    fn set_openapi(text: str) -> ()
 }
 
-priv struct AppStateData { priv caller: Option<Caller>, priv cookie: str, priv options: AppOptions, priv uses_secret: bool }
+priv struct AppStateData { priv caller: Option<Caller>, priv cookie: str, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str }
 
 pub layer AppState.Memory: AppState {
     let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
-        AppStateData { caller: .None, cookie: "", options: AppOptions {}, uses_secret: false }
+        AppStateData { caller: .None, cookie: "", options: AppOptions {}, layers: [], openapi: "" }
     )
 
     fn caller() -> Option<Caller> { std.sync.Shared.with_mutex(state, { s => s.caller.clone() }) }
@@ -57,6 +64,8 @@ pub layer AppState.Memory: AppState {
     }
     fn options() -> AppOptions { std.sync.Shared.with_mutex(state, { s => s.options.clone() }) }
     fn configure(options: AppOptions) -> () { std.sync.Shared.with_mutex(state, { mut s => s.options = options.clone() }) }
-    fn use_secret() -> () { std.sync.Shared.with_mutex(state, { mut s => s.uses_secret = true }) }
-    fn uses_secret() -> bool { std.sync.Shared.with_mutex(state, { s => s.uses_secret }) }
+    fn note(layer: str) -> () { std.sync.Shared.with_mutex(state, { mut s => if !s.layers.contains(layer) { s.layers.push(layer.clone()) } }) }
+    fn noted(layer: str) -> bool { std.sync.Shared.with_mutex(state, { s => s.layers.contains(layer) }) }
+    fn openapi() -> str { std.sync.Shared.with_mutex(state, { s => s.openapi.clone() }) }
+    fn set_openapi(text: str) -> () { std.sync.Shared.with_mutex(state, { mut s => s.openapi = text.clone() }) }
 }

@@ -246,3 +246,34 @@ test "a long list of invalid elements gets a short answer" {
     let (status, body) = post("/v1/many/7", items)
     assert status == 422 && body.len() < 10000 && body.contains("Only the first 100 invalid fields are listed.")
 }
+
+@derive(std.Json)
+priv struct Pair<T> { pub first: T, pub others: Vec<T>, pub last: Option<Holder<T>> }
+
+@derive(std.Json, Copy)
+priv struct Holder<T> { pub held: T }
+
+@derive(spatter.Api)
+priv service Pairs {
+    @http.post(path: "/pairs")
+    @http.body(pair)
+    fn add(pair: Pair<Tiny>) -> u64
+}
+
+@derive(std.Json, Copy)
+priv struct Tiny { pub stars: Stars }
+
+priv layer Pairs.Fake: Pairs { fn add(pair: Pair<Tiny>) -> u64 { pair.others.len() } }
+
+test "generic bodies are checked down to what they hold" {
+    provide { Pairs.Fake, Pairs.App, spatter.Defaults } {
+        let send = "Content-Type: application/json\r\n"
+        assert http.call(.Post, "/pairs", send, r#"{"first":{"stars":1},"others":[{"stars":2}]}"#).status == 200
+        let bad = http.call(.Post, "/pairs", send, r#"{"first":{"stars":0},"others":[{"stars":2},{"stars":9}],"last":{"held":{}}}"#)
+        assert bad.status == 422
+        let body = std.bytes.to_str(bad.body.as_bytes()) ?? ""
+        assert body.contains(r#""first.stars":["must be between 1 and 5"]"#)
+        assert body.contains(r#""others[1].stars":["must be between 1 and 5"]"#)
+        assert body.contains(r#""last.held.stars":["is required"]"#)
+    }
+}

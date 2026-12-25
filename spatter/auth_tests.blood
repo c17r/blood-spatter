@@ -233,7 +233,7 @@ test "a missing or short secret is refused" {
 priv fn asks_for_secret() -> bool needs { http.App, AppState } fails { http.RouteConflict } {
     let b = http.RouterBuilder.new()
     http.App.routes(mut b)?
-    AppState.uses_secret()
+    AppState.noted("token") || AppState.noted("cookie")
 }
 
 test "only sign-in layers ask for a secret" {

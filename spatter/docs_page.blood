@@ -1,0 +1,298 @@
+/// The page [[Docs]] shows at `/docs`. It reads `/openapi.json` and loads nothing from elsewhere.
+/// Whatever the document says is put on the page as text, never as HTML.
+namespace spatter
+
+/// Addresses are relative, so that the page also works behind a proxy that adds a path in front.
+priv const DOCS_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>API docs</title>
+<link rel="stylesheet" href="docs/page.css">
+<script src="docs/page.js" defer></script>
+</head>
+<body>
+<header id="top"><h1>API docs</h1></header>
+<div id="layout">
+<nav id="nav" aria-label="Endpoints"></nav>
+<main id="main"><p>Loading…</p></main>
+</div>
+<noscript>This page needs JavaScript. The same description is in <a href="openapi.json">openapi.json</a>.</noscript>
+</body>
+</html>
+"#
+
+priv const DOCS_STYLE: str = r#":root {
+  --bg: #ffffff; --panel: #f6f7f9; --line: #d9dde3; --text: #1b1f24; --quiet: #59636e; --accent: #a3182b;
+  --get: #0b5cad; --post: #1a7038; --put: #8a5300; --delete: #b3202f; --other: #5b4a9c; --code: #eef0f3;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171b; --panel: #1c2026; --line: #343b44; --text: #e6e9ed; --quiet: #a0a9b4; --accent: #ff8593;
+    --get: #7ab8ff; --post: #6fd08c; --put: #f0b45a; --delete: #ff8b94; --other: #bcaef5; --code: #252b32;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+code, pre, textarea, .path { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+header .token { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+#layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); max-width: 1200px; margin: 0 auto; }
+nav { padding: 20px 8px 20px 24px; position: sticky; top: 0; align-self: start; max-height: 100vh; overflow: auto; }
+nav h2 { font-size: 13px; margin: 16px 0 4px; }
+nav h2:first-child { margin-top: 0; }
+nav a { display: flex; gap: 8px; padding: 3px 6px; color: var(--text); text-decoration: none; border-radius: 4px; overflow-wrap: anywhere; }
+nav a:hover { background: var(--panel); }
+main { padding: 20px 24px 80px; min-width: 0; }
+main > section > h2 { font-size: 18px; margin: 28px 0 4px; }
+main > section:first-child > h2 { margin-top: 0; }
+.quiet { color: var(--quiet); }
+.text { white-space: pre-line; margin: 4px 0 12px; }
+details.op { border: 1px solid var(--line); border-radius: 6px; margin: 8px 0; background: var(--bg); }
+details.op > summary { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 10px 14px; cursor: pointer; list-style: none; }
+details.op > summary::-webkit-details-marker { display: none; }
+details.op[open] > summary { border-bottom: 1px solid var(--line); background: var(--panel); }
+.inside { padding: 4px 14px 16px; }
+.inside h3 { font-size: 14px; margin: 18px 0 6px; }
+.path { font-size: 14px; overflow-wrap: anywhere; }
+.method { font: 700 12px/1.5 ui-monospace, Menlo, Consolas, monospace; min-width: 52px; color: var(--other); }
+.get { color: var(--get); } .post { color: var(--post); } .put, .patch { color: var(--put); } .delete { color: var(--delete); }
+.tag { font-size: 12px; border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; color: var(--quiet); }
+.fields { margin: 0; padding: 0; list-style: none; border-left: 2px solid var(--line); }
+.fields li { padding: 3px 0 3px 12px; overflow-wrap: anywhere; }
+.fields code { background: var(--code); border-radius: 3px; padding: 1px 4px; }
+.answers { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; }
+.answers dt { font-weight: 600; } .answers dd { margin: 0; }
+label { display: block; margin: 8px 0 2px; font-size: 13px; }
+input, select, textarea, button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 8px; }
+form input, form select { width: min(100%, 360px); }
+textarea { width: 100%; min-height: 120px; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; resize: vertical; }
+button { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; padding: 6px 16px; margin-top: 12px; cursor: pointer; }
+button:disabled { opacity: .6; cursor: default; }
+pre { background: var(--code); border-radius: 4px; padding: 10px 12px; overflow: auto; max-height: 420px; margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) { #layout { display: block; } nav { display: none; } header .token { margin-left: 0; } main { padding: 16px; } header { padding: 14px 16px; } }
+"#
+
+priv const DOCS_SCRIPT: str = r#"'use strict';
+let api;
+let token = '';
+
+// An element with attributes and children. Texts become text nodes.
+function el(name, attrs, ...children) {
+  const node = document.createElement(name);
+  for (const [key, value] of Object.entries(attrs || {})) if (value !== undefined && value !== false) node.setAttribute(key, value === true ? '' : value);
+  for (const child of children.flat(Infinity)) if (child !== undefined && child !== null && child !== '') node.append(child);
+  return node;
+}
+
+const named = schema => schema && schema.$ref ? schema.$ref.split('/').pop() : '';
+const resolve = schema => schema && schema.$ref ? api.components.schemas[named(schema)] || {} : schema || {};
+
+// `anyOf` with `null` is how an optional value is written.
+function plain(schema) {
+  const options = (schema && schema.anyOf || []).filter(s => s.type !== 'null');
+  return options.length ? { schema: options[0], nullable: true } : { schema: schema || {}, nullable: false };
+}
+
+function typeName(given) {
+  const { schema, nullable } = plain(given);
+  const type = resolve(schema);
+  let name = named(schema) || type.type || 'anything';
+  if (type.type === 'array') name = type.items ? 'list of ' + typeName(type.items) : 'list';
+  else if (type.type === 'object' && type.additionalProperties) name = 'map of ' + typeName(type.additionalProperties);
+  return name + (nullable ? ' or null' : '');
+}
+
+function range(low, high, unit) {
+  const of = n => unit ? ' ' + (n === 1 ? unit : unit + 's') : '';
+  if (low !== undefined && high !== undefined) return low === high ? low + of(low) : low + ' to ' + high + of(high);
+  if (low !== undefined) return 'at least ' + low + of(low);
+  if (high !== undefined) return 'at most ' + high + of(high);
+  return '';
+}
+
+function rules(given) {
+  const schema = plain(given).schema, type = resolve(schema), out = [];
+  if (type.enum) out.push('one of ' + type.enum.join(', '));
+  out.push(range(type.minimum, type.maximum), range(type.minLength, type.maxLength, 'character'), range(type.minItems, type.maxItems, 'item'));
+  if (type.exclusiveMinimum !== undefined) out.push('more than ' + type.exclusiveMinimum);
+  if (type.exclusiveMaximum !== undefined) out.push('less than ' + type.exclusiveMaximum);
+  if (type.description) out.push(type.description);
+  return out.filter(Boolean).join('. ');
+}
+
+function fieldLine(name, schema, required, note) {
+  const more = rules(schema);
+  return [el('code', {}, name), ' ', typeName(schema), required ? '' : el('span', { class: 'quiet' }, ' (optional)'),
+    note ? el('span', { class: 'quiet' }, ' in ' + note) : '', more ? el('span', { class: 'quiet' }, ' – ' + more) : ''];
+}
+
+// The fields of an object, or of the objects in a list. `seen` stops at types that contain themselves.
+function fields(given, seen) {
+  const schema = plain(given).schema, type = resolve(schema), name = named(schema);
+  if (type.type === 'array' && type.items) return fields(type.items, seen);
+  if (type.additionalProperties) return fields(type.additionalProperties, seen);
+  if (!type.properties || seen.includes(name)) return null;
+  const within = name ? [...seen, name] : seen, required = type.required || [];
+  return el('ul', { class: 'fields' }, Object.entries(type.properties).map(([key, value]) =>
+    el('li', {}, fieldLine(key, value, required.includes(key)), fields(value, within))));
+}
+
+function shape(schema) {
+  const more = named(schema) || resolve(schema).type !== 'object' ? el('div', {}, typeName(schema), rules(schema) && el('span', { class: 'quiet' }, ' – ' + rules(schema))) : '';
+  return [more, fields(schema, [])];
+}
+
+// Something of the right shape to start from.
+function example(given, seen) {
+  const { schema, nullable } = plain(given), type = resolve(schema), name = named(schema);
+  if (nullable || seen.includes(name)) return null;
+  if (type.enum) return type.enum[0];
+  if (type.type === 'integer' || type.type === 'number') return type.minimum ?? (type.exclusiveMinimum !== undefined ? type.exclusiveMinimum + 1 : 0);
+  if (type.type === 'boolean') return false;
+  if (type.type === 'array') return type.prefixItems ? type.prefixItems.map(s => example(s, seen)) : [];
+  if (type.type === 'object') {
+    const within = name ? [...seen, name] : seen, out = {};
+    for (const [key, value] of Object.entries(type.properties || {})) if (!plain(value).nullable) out[key] = example(value, within);
+    return out;
+  }
+  return '';
+}
+
+function control(id, schema, required) {
+  const type = resolve(plain(schema).schema);
+  const choices = type.enum || (type.type === 'boolean' ? ['true', 'false'] : null);
+  if (choices) return el('select', { id }, required ? [] : el('option', { value: '' }, ''), choices.map(c => el('option', { value: c }, c)));
+  return el('input', { id, autocomplete: 'off', spellcheck: 'false', required });
+}
+
+async function show(output, response) {
+  const type = response.headers.get('Content-Type') || '';
+  let body = await response.text();
+  if (type.includes('json')) try { body = JSON.stringify(JSON.parse(body), null, 2); } catch { /* shown as it is */ }
+  output.replaceChildren(el('p', {}, el('strong', {}, String(response.status)), ' ' + response.statusText), body ? el('pre', {}, body) : el('p', { class: 'quiet' }, 'No content'));
+}
+
+// Requests go to this app only, with the token from the top of the page and the cookies the browser has.
+function tryIt(method, path, op) {
+  if (['connect', 'trace'].includes(method)) return el('p', { class: 'quiet' }, 'Browsers can\'t send this kind of request.');
+  const inputs = [], id = op.operationId;
+  const form = el('form', {}), output = el('div', { 'aria-live': 'polite' });
+  const add = (place, name, schema, required, rest) => {
+    const input = control(id + '-' + place + '-' + name, schema, required);
+    inputs.push({ place, name, input, rest });
+    form.append(el('label', { for: input.id }, name + (required ? '' : ' (optional)')), input);
+  };
+  for (const p of op.parameters || []) if (p.in !== 'cookie') add(p.in, p.name, p.schema, p.required, p['x-rest']);
+  const content = op.requestBody ? op.requestBody.content : {};
+  const json = content['application/json'], fielded = content['application/x-www-form-urlencoded'];
+  let text;
+  if (fielded) for (const [name, schema] of Object.entries(fielded.schema.properties || {})) add('form', name, schema, (fielded.schema.required || []).includes(name));
+  else if (op.requestBody) {
+    text = el('textarea', { id: id + '-body', spellcheck: 'false' });
+    if (json) text.value = JSON.stringify(example(json.schema, []), null, 2);
+    form.append(el('label', { for: text.id }, 'Body'), text);
+  }
+  const send = el('button', { type: 'submit' }, 'Send');
+  form.append(el('div', {}, send));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    let url = path;
+    const query = new URLSearchParams(), headers = {}, sent = new URLSearchParams();
+    for (const { place, name, input, rest } of inputs) {
+      if (place === 'path') { url = url.replace('{' + name + '}', () => rest ? input.value.split('/').map(encodeURIComponent).join('/') : encodeURIComponent(input.value)); continue; }
+      if (input.value === '') continue;
+      if (place === 'query') query.append(name, input.value);
+      if (place === 'header') headers[name] = input.value;
+      if (place === 'form') sent.append(name, input.value);
+    }
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    let body;
+    if (fielded) { body = sent.toString(); headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+    if (text) { body = text.value; headers['Content-Type'] = json ? 'application/json' : 'application/octet-stream'; }
+    send.disabled = true;
+    try {
+      const target = new URL('.' + url, document.baseURI);
+      for (const [name, value] of query) target.searchParams.append(name, value);
+      await show(output, await fetch(target, { method: method.toUpperCase(), headers, body }));
+    } catch (error) {
+      output.replaceChildren(el('p', {}, 'The request failed: ' + error.message));
+    } finally { send.disabled = false; }
+  });
+  return [form, output];
+}
+
+function endpoint(path, key, op) {
+  const method = key.replace('x-', ''), auth = op['x-auth'], limit = op['x-limit-per-minute'];
+  const body = op.requestBody ? op.requestBody.content : null;
+  const card = el('details', { class: 'op', id: op.operationId },
+    el('summary', {}, el('span', { class: 'method ' + method }, method.toUpperCase()), el('span', { class: 'path' }, path), el('span', { class: 'quiet' }, op.summary),
+      auth ? el('span', { class: 'tag' }, auth.roles.length ? 'role: ' + auth.roles.join(' and ') : 'signed in') : '',
+      limit ? el('span', { class: 'tag' }, limit + ' a minute') : ''));
+  // Filled in when it is first opened, to keep a long page quick.
+  card.addEventListener('toggle', () => {
+    if (!card.open || card.querySelector('.inside')) return;
+    const inside = el('div', { class: 'inside' });
+    if (op.description) inside.append(el('p', { class: 'text' }, op.description));
+    if (op.parameters) inside.append(el('h3', {}, 'Parameters'), el('ul', { class: 'fields' }, op.parameters.map(p => el('li', {}, fieldLine(p.name, p.schema, p.required, p.in)))));
+    if (body) {
+      inside.append(el('h3', {}, 'Body'));
+      for (const [type, value] of Object.entries(body)) inside.append(el('div', { class: 'quiet' }, type), ...shape(value.schema || {}).filter(Boolean));
+    }
+    inside.append(el('h3', {}, 'Answers'), el('dl', { class: 'answers' }, Object.entries(op.responses).map(([status, answer]) => {
+      const kinds = Object.values(answer.content || {}), error = status === 'default' || Number(status) >= 400;
+      return [el('dt', {}, status), el('dd', {}, answer.description, kinds.length && !error ? el('div', {}, shape(kinds[0].schema || {})) : '')];
+    })));
+    inside.append(el('h3', {}, 'Try it'), ...[tryIt(method, path, op)].flat());
+    card.append(inside);
+  });
+  return card;
+}
+
+function openLinked() {
+  const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+  if (target && target.matches('details')) { target.open = true; target.scrollIntoView(); }
+}
+
+async function start() {
+  const top = document.getElementById('top'), main = document.getElementById('main'), nav = document.getElementById('nav');
+  try {
+    const response = await fetch('openapi.json');
+    if (!response.ok) throw new Error(response.status + ' ' + response.statusText);
+    api = await response.json();
+  } catch (error) {
+    main.replaceChildren(el('p', {}, 'Could not load the description of this API: ' + error.message));
+    return;
+  }
+  document.title = api.info.title + ' docs';
+  top.replaceChildren(el('h1', {}, api.info.title), el('span', { class: 'quiet' }, api.info.version), el('a', { href: 'openapi.json' }, 'openapi.json'));
+  if (((api.components || {}).securitySchemes || {}).token) {
+    const input = el('input', { id: 'token', type: 'password', autocomplete: 'off', placeholder: 'Sent with "Try it"' });
+    input.addEventListener('input', () => { token = input.value.trim(); });
+    top.append(el('div', { class: 'token' }, el('label', { for: 'token' }, 'Token'), input));
+  }
+  const groups = new Map((api.tags || []).map(tag => [tag.name, { doc: tag.description, cards: [], links: [] }]));
+  for (const [path, methods] of Object.entries(api.paths)) for (const [key, op] of Object.entries(methods)) {
+    const name = (op.tags || ['Other'])[0];
+    if (!groups.has(name)) groups.set(name, { cards: [], links: [] });
+    const method = key.replace('x-', '');
+    groups.get(name).cards.push(endpoint(path, key, op));
+    groups.get(name).links.push(el('a', { href: '#' + encodeURIComponent(op.operationId) }, el('span', { class: 'method ' + method }, method.toUpperCase()), el('span', { class: 'path' }, path)));
+  }
+  main.replaceChildren();
+  for (const [name, group] of groups) {
+    main.append(el('section', {}, el('h2', {}, name), group.doc ? el('p', { class: 'text quiet' }, group.doc) : '', group.cards));
+    nav.append(el('h2', {}, name), ...group.links);
+  }
+  if (!groups.size) main.append(el('p', {}, 'This app has no endpoints to show.'));
+  window.addEventListener('hashchange', openLinked);
+  openLinked();
+}
+
+start();
+"#

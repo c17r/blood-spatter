@@ -35,6 +35,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.SecurityHeaders` | Adds `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` unless the app set them |
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457) |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
+| `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
 To leave one out, list the ones you want instead of `spatter.Defaults`, followed by `spatter.Base`:
 
@@ -183,6 +184,32 @@ provide {
 } { .. }
 ```
 
+## API docs
+
+Run the app with `SPATTER_ENV=development` and open `/docs`. The page lists every endpoint with its inputs, rules, answers and permissions, and can send requests to try them. `/openapi.json` has the same as an OpenAPI 3.1 document, for tools that generate clients or import an API.
+
+Both come from your code. The comment above an endpoint describes it, and its first line is the summary:
+
+```blood
+/// Add a todo.
+///
+/// It goes to the end of the list.
+@http.post(path: "/todos", status: 201)
+@http.body(todo)
+fn add(todo: NewTodo) -> Todo
+```
+
+To leave an endpoint out, write `@spatter.docs(hidden: true)`. It still answers requests, so this is no protection.
+
+Outside development both addresses answer `404`. `docs.enabled = true` turns them on there too, and then **anyone who can reach the app can read them**. `docs.enabled = false` turns them off everywhere.
+
+Limits:
+
+- Only services that derive `spatter.Api` are described in full. One that derives `http.Api` is missing, or shows up without its types when another service mounts it.
+- Comments on types and their fields don't reach the docs, because Blood 0.0.22 doesn't pass them on. A field with `@spatter.validation(message: "..")` shows that message.
+- A rule that isn't a range or a length shows as "Has a rule of its own". Enums whose variants hold something, and fields with a hand-written JSON name (`rename:`), aren't described.
+- The page loads nothing from other sites, and keeps a token you enter only until you close it. "Try it" can't set cookies, but sends those the browser already has.
+
 ## Your own middleware
 
 Middleware is a layer that wraps `http.App`. The trailing `..` passes everything else through.
@@ -220,6 +247,9 @@ Sources, where later ones win and every file is optional:
 | `limit.address_header` | | Header your proxy puts the caller's address in |
 | `cors.origins` | | Sites whose pages may call the app |
 | `cors.credentials` | `false` | Whether those pages may use the sign-in cookie |
+| `docs.enabled` | in development | Whether `/docs` and `/openapi.json` answer |
+| `docs.title` | `API` | Name of the API in its docs |
+| `docs.version` | `1.0.0` | Version of the API in its docs |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 

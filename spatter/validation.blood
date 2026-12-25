@@ -399,11 +399,12 @@ priv fn quoted(n: u64, digits: bool) -> str {
     text
 }
 
-/// What a rule on text says about length, when length is why it refuses `text`.
+/// The shortest and longest text a rule accepts, or `None` when that can't be told. No longest
+/// means there is no limit.
 ///
 /// A rule that calls `self.len()` has no text a derive could read. The rule itself still answers
 /// for any text, so this finds the lengths it accepts. A length it accepts is never blamed.
-priv fn length_message<B: std.Json>(text: str, holds: fn(B) -> bool) -> Option<str> {
+priv fn accepted_lengths<B: std.Json>(holds: fn(B) -> bool) -> Option<(u64, Option<u64>)> {
     let start: Option<(u64, bool)> = .None
     for digits in [false, true] {
         for n in 0..65u64 { if start is .None && accepts_length<B>(n, digits, holds) { start = .Some((n, digits)) } }
@@ -416,7 +417,12 @@ priv fn length_message<B: std.Json>(text: str, holds: fn(B) -> bool) -> Option<s
     let .Some((found, digits)) = start else { return .None }
     let low = if found <= 64 { found } else { last_refused<B>(found / 2, found, digits, holds) + 1 }
     let high: Option<u64> = if accepts_length<B>(MAX_PROBE, digits, holds) { .None } else { .Some(first_refused<B>(found, MAX_PROBE, digits, holds) - 1) }
+    .Some((low, high))
+}
 
+/// What a rule on text says about length, when length is why it refuses `text`.
+priv fn length_message<B: std.Json>(text: str, holds: fn(B) -> bool) -> Option<str> {
+    let .Some((low, high)) = accepted_lengths<B>(holds) else { return .None }
     let n = text.len()
     let too_long = match high { .Some(h) => n > h, .None => false }
     if n >= low && !too_long { return .None }

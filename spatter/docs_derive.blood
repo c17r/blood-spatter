@@ -1,0 +1,408 @@
+/// Compile-time half of `docs.blood`: what [[spatter.Api]] knows about types, rules and
+/// permissions, written into the generated code as OpenAPI schemas.
+namespace spatter
+
+/// A type with a name that the schemas of an endpoint refer to.
+priv struct NamedType { priv ty: std.meta.Ty, priv key: str, priv name: str }
+
+/// `text` as JSON.
+priv fn json_text(text: str) -> str { std.json.encode(text) }
+
+/// Letters, digits, `.`, `_` and `-`, which are all OpenAPI allows in the name of a type.
+priv fn component_key(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        out.push_byte(if fine { b & 127 } else { '_' })
+    }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// A type the way people say it, such as `Page_Todo` for `Page<Todo>`.
+priv fn type_label(s: std.meta.Schema, ty: std.meta.Ty, full: bool, depth: u64) -> str {
+    if depth > 4 { return "etc" }
+    match s.types[ty.id] {
+        .Str => "text",
+        .Bool => "bool",
+        .Scalar { kind } => match kind {
+            .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+            .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool",
+        },
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let out = if !full { info.name.clone() } else if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+            let inner = if info.type_args.len() > 0 { info.type_args.clone() } else { args.clone() }
+            for a in inner { out.push("_${type_label(s, a, full, depth + 1)}") }
+            out
+        },
+        _ => "other",
+    }
+}
+
+priv fn is_json_number(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    digits != "" && std.bytes.of_str(digits).all({ b => (b >= '0' && b <= '9') || b == '.' }) && is_number(text)
+}
+
+/// What a rule adds to a schema: members after the type, each with a comma in front. Parts that
+/// JSON Schema has no words for are only mentioned.
+priv fn rule_members(rule: str, numeric: bool) -> str {
+    let out = ""
+    let other = false
+    for part in rule.split(" && ") {
+        if part.trim() == "self != \"\"" { out.push(",\"minLength\":1"); continue }
+        let bound: Option<Bound> = if numeric { bound_of(part.trim()) } else { .None }
+        let (word, number) = match bound {
+            .Some(.AtLeast(n)) => ("minimum", n.clone()),
+            .Some(.MoreThan(n)) => ("exclusiveMinimum", n.clone()),
+            .Some(.AtMost(n)) => ("maximum", n.clone()),
+            .Some(.LessThan(n)) => ("exclusiveMaximum", n.clone()),
+            .None => ("", ""),
+        }
+        if is_json_number(number) { out.push(",\"$word\":$number") } else { other = true }
+    }
+    if other { out.push(",\"description\":\"Has a rule of its own.\"") }
+    out
+}
+
+priv fn scalar_schema(kind: std.meta.Scalar, rule: str) -> str {
+    let more = if rule == "" { "" } else { rule_members(rule, true) }
+    let (low, high) = match kind {
+        .U8 => ("0", "255"),
+        .U16 => ("0", "65535"),
+        .I8 => ("-128", "127"),
+        .I16 => ("-32768", "32767"),
+        .U32 | .U64 => ("0", ""),
+        .I32 | .I64 => ("", ""),
+        .F16 | .F32 | .F64 => return "{\"type\":\"number\"$more}",
+        .Bool => return "{\"type\":\"boolean\"}",
+    }
+    // The range of a small type, unless the rule has one.
+    let range = ""
+    if low != "" && !more.contains("inimum\"") { range.push(",\"minimum\":$low") }
+    if high != "" && !more.contains("aximum\"") { range.push(",\"maximum\":$high") }
+    "{\"type\":\"integer\"$range$more}"
+}
+
+/// The JSON Schema of `ty`. Types with a name go into `found`, and the schema refers to them.
+priv fn schema_of(s: std.meta.Schema, ty: std.meta.Ty, rule: str, mut found: Vec<NamedType>) -> str {
+    match s.types[ty.id] {
+        .Str => "{\"type\":\"string\"${if rule == "" { "" } else { rule_members(rule, false) }}}",
+        .Bool => "{\"type\":\"boolean\"}",
+        .Scalar { kind } => scalar_schema(kind, rule),
+        .View { elem } => schema_of(s, elem, rule, mut found),
+        .Slice { elem } => list_schema(s, elem, rule, mut found),
+        .Array { len, elem } => "{\"type\":\"array\",\"items\":${schema_of(s, elem, "", mut found)},\"minItems\":$len,\"maxItems\":$len}",
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for i in items { parts.push(schema_of(s, i, "", mut found)) }
+            "{\"type\":\"array\",\"prefixItems\":[${std.text.join(parts, ",")}],\"minItems\":${items.len()},\"maxItems\":${items.len()}}"
+        },
+        .Named { def, args } => {
+            if argument_of(s, ty, "std.Option") is .Some(inner) { return "{\"anyOf\":[${schema_of(s, inner, rule, mut found)},{\"type\":\"null\"}]}" }
+            if argument_of(s, ty, "std.Vec") is .Some(elem) { return list_schema(s, elem, rule, mut found) }
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.Map" || info.generic_path == "std.Map" {
+                let inner = if args.len() == 2 { args.clone() } else { info.type_args.clone() }
+                if inner.len() != 2 { return "{\"type\":\"object\"}" }
+                return "{\"type\":\"object\",\"additionalProperties\":${schema_of(s, inner[1], "", mut found)}}"
+            }
+            let known = match info.shape {
+                .Refined { refined } => return schema_of(s, refined.base, if refined.rule == "" { "?" } else { refined.rule.clone() }, mut found),
+                .Struct { .. } => true,
+                .Enum { .. } => choices_of(s, ty) != "",
+                _ => false,
+            }
+            if !known { return "{}" }
+            let key = component_key(type_label(s, ty, true, 0))
+            if !found.any({ t => t.key == key }) { found.push(NamedType { ty, key: key.clone(), name: component_key(type_label(s, ty, false, 0)) }) }
+            "{\"$$ref\":${quoted_key(key)}}"
+        },
+        _ => "{}",
+    }
+}
+
+priv fn list_schema(s: std.meta.Schema, elem: std.meta.Ty, rule: str, mut found: Vec<NamedType>) -> str {
+    "{\"type\":\"array\",\"items\":${schema_of(s, elem, "", mut found)}${if rule == "" { "" } else { rule_members(rule, false) }}}"
+}
+
+/// `schema` of a type with rule `r`, which may only be known when the app runs.
+priv fn ruled(mut b: std.meta.Builder, u: DocUses, schema: std.meta.Expr, refined: Option<std.meta.Refined>) -> std.meta.Expr {
+    let .Some(r) = refined else { return schema }
+    if r.rule != "" { return schema }
+    let holds = std.meta.push_expr(mut b, std.meta.ExprNode.Def { target: r.holds, type_args: [] })
+    call(mut b, u.ruled, [r.base], [schema, holds])
+}
+
+/// The schema of field `f`, with its message when it has one.
+priv fn field_schema(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, f: std.meta.Field, ty: std.meta.Ty, mut found: Vec<NamedType>) -> std.meta.Expr fails { std.meta.Refused } {
+    let schema = match f.refined { .Some(r) => schema_of(s, r.base, r.rule, mut found), .None => schema_of(s, ty, "", mut found) }
+    let message = std.meta.attr_str(f.attrs, "message", "")?
+    if message != "" && schema != "{}" {
+        let plain = schema.replace(",\"description\":\"Has a rule of its own.\"", "")
+        schema = "${plain[0..plain.len() - 1]},\"description\":${json_text(message)}}"
+    }
+    let text = std.meta.str_lit(mut b, schema)
+    ruled(mut b, u, text, f.refined)
+}
+
+priv fn is_optional(s: std.meta.Schema, f: std.meta.Field, ty: std.meta.Ty) -> bool { argument_of(s, ty, "std.Option") is .Some(_) || !(f.default is .Required) }
+
+/// The definitions the generated description names.
+priv struct DocUses {
+    priv describing: std.meta.Def, priv asks: std.meta.Def, priv describe: std.meta.Def, priv with_details: std.meta.Def,
+    priv details: std.meta.Def, priv input: std.meta.Def, priv object_type: std.meta.Def, priv enum_type: std.meta.Def,
+    priv choices: std.meta.Def, priv ruled: std.meta.Def, priv status_of: std.meta.Def,
+}
+
+priv fn doc_uses(s: std.meta.Schema) -> DocUses fails { std.meta.Refused } {
+    DocUses {
+        describing: std.meta.declared_use(s, "spatter.internal.describing")?,
+        asks: std.meta.declared_use(s, "spatter.internal.asks_description")?,
+        describe: std.meta.declared_use(s, "spatter.internal.describe")?,
+        with_details: std.meta.declared_use(s, "spatter.internal.with_details")?,
+        details: std.meta.declared_use(s, "spatter.internal.details")?,
+        input: std.meta.declared_use(s, "spatter.internal.input")?,
+        object_type: std.meta.declared_use(s, "spatter.internal.object_type")?,
+        enum_type: std.meta.declared_use(s, "spatter.internal.enum_type")?,
+        choices: std.meta.declared_use(s, "spatter.internal.choices")?,
+        ruled: std.meta.declared_use(s, "spatter.internal.ruled")?,
+        status_of: std.meta.declared_use(s, "spatter.internal.status_of")?,
+    }
+}
+
+/// One `internal.input(..)`.
+priv fn input_expr(mut b: std.meta.Builder, u: DocUses, arg: str, name: str, schema: std.meta.Expr, required: bool) -> std.meta.Expr {
+    let arg_e = std.meta.str_lit(mut b, arg)
+    let name_e = std.meta.str_lit(mut b, name)
+    let required_e = std.meta.bool_lit(mut b, required)
+    call(mut b, u.input, [], [arg_e, name_e, schema, required_e])
+}
+
+/// The schema of a value that arrives as text, in a path, query, header, cookie or form.
+priv fn text_schema(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, ty: std.meta.Ty, rule: str) -> std.meta.Expr {
+    if argument_of(s, ty, "std.Option") is .Some(inner) { return text_schema(mut b, s, u, inner, rule) }
+    if s.types[ty.id] is .View { elem } { return text_schema(mut b, s, u, elem, rule) }
+    let names = choices_of(s, ty)
+    if names != "" {
+        let names_e = std.meta.str_lit(mut b, names)
+        return call(mut b, u.choices, [ty], [names_e])
+    }
+    let found: Vec<NamedType> = []
+    let schema = schema_of(s, ty, rule, mut found)
+    // Any other type of the app's own is written as text of some form.
+    std.meta.str_lit(mut b, if found.is_empty() && schema != "{}" { schema } else { "{\"type\":\"string\"}" })
+}
+
+/// The fields of the struct `ty`, which arrive as text.
+priv fn text_fields(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, arg: str, ty: std.meta.Ty, mut out: Vec<std.meta.Expr>) {
+    let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return }
+    for f in fields {
+        let schema = match f.refined { .Some(r) => text_schema(mut b, s, u, r.base, r.rule), .None => text_schema(mut b, s, u, f.ty, "") }
+        schema = ruled(mut b, u, schema, f.refined)
+        out.push(input_expr(mut b, u, arg, f.name, schema, !is_optional(s, f, f.ty)))
+    }
+}
+
+/// How `ty` is answered, and its schema.
+priv fn response_of(s: std.meta.Schema, ty: std.meta.Ty, mut found: Vec<NamedType>) -> (str, str) {
+    if argument_of(s, ty, "http.With") is .Some(inner) { return response_of(s, inner, mut found) }
+    match s.types[ty.id] {
+        .Unit => ("none", ""),
+        .Str => ("text", ""),
+        .View { elem } => response_of(s, elem, mut found),
+        .Named { def, .. } if std.meta.def_info(s, def).path == "http.Response" => ("any", ""),
+        _ => {
+            if argument_of(s, ty, "std.Vec") is .Some(elem) { if s.types[elem.id] is .Scalar { kind: .U8 } { return ("bytes", "") } }
+            ("json", schema_of(s, ty, "", mut found))
+        },
+    }
+}
+
+/// The statuses the errors of `sig` are answered with. `0` stands for one that depends on what
+/// the error holds.
+priv fn error_statuses(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, errors: Vec<std.meta.Def>) -> Vec<std.meta.Expr> {
+    let out: Vec<std.meta.Expr> = []
+    for e in errors {
+        let info = std.meta.def_info(s, e)
+        if info.path == "http.Answered" { continue }
+        let ty = named(mut b, e, [])
+        let samples: Vec<std.meta.Expr> = []
+        let unsure = false
+        match info.shape {
+            .Struct { fields, .. } => if fields.is_empty() {
+                samples.push(std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: e, type_args: [], fields: [] }))
+            } else { unsure = true },
+            .Enum { variants, .. } => for v in variants {
+                if v.fields.is_empty() {
+                    samples.push(std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: e, type_args: [], variant: v.name.clone(), fields: [] }))
+                } else { unsure = true }
+            },
+            _ => unsure = true,
+        }
+        for sample in samples { out.push(call(mut b, u.status_of, [ty], [sample])) }
+        if unsure { out.push(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U16 { value: 0 } })) }
+    }
+    out
+}
+
+/// Whether `@spatter.docs(hidden: true)` is in `attrs`.
+priv fn is_hidden(attrs: Vec<std.meta.Attr>, docs: std.meta.Def, op: str) -> bool fails { std.meta.Refused } {
+    let hidden = false
+    for a in attrs {
+        if a.by.id != docs.id { continue }
+        if a.args.is_empty() { fail refuse_op(op, "write `@spatter.docs(hidden: true)`") }
+        for arg in a.args {
+            if arg.key != "hidden" { fail refuse_op(op, "`@spatter.docs` has no `${arg.key}`: it takes `hidden`") }
+            let .Bool { value } = arg.value else { fail refuse_op(op, "write `@spatter.docs(hidden: true)`") }
+            hidden = value
+        }
+    }
+    hidden
+}
+
+/// Which parameters of an operation an attribute such as `@http.body(todo)` names.
+priv fn bound_by(s: std.meta.Schema, op: std.meta.OpSig, attribute: str) -> Vec<str> fails { std.meta.Refused } {
+    let by = std.meta.declared_use(s, attribute)?
+    let out: Vec<str> = []
+    for a in op.attrs { if a.by.id == by.id { for arg in a.args { out.push(arg.key.clone()) } } }
+    out
+}
+
+/// `internal.details(..)` for one operation.
+priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses, op: std.meta.OpSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { attrs, doc, .. } = std.meta.def_info(s, s.target).shape else { return std.meta.str_lit(mut b, "") }
+    let auth = std.meta.declared_use(s, "spatter.auth")?
+    let name = op.sig.name
+    let demands: Vec<Demand> = if is_public(op.attrs) { [] } else { demands_of(attrs, auth, "")? }
+    for d in demands_of(op.attrs, auth, name)? { demands.push(Demand { role: d.role.clone(), policy: d.policy }) }
+    let roles: Vec<str> = []
+    for d in demands { if d.role != "" && !roles.contains(d.role) { roles.push(d.role.clone()) } }
+    let policy = demands.any({ d => d.policy is .Some(_) })
+    let per_minute = limit_of(op.attrs, std.meta.declared_use(s, "spatter.limit")?, name)?
+    let hidden = is_hidden(op.attrs, std.meta.declared_use(s, "spatter.docs")?, name)?
+
+    let bodies = bound_by(s, op, "http.body")?
+    let forms = bound_by(s, op, "http.form")?
+    let several = bound_by(s, op, "http.query_struct")?
+    let skipped = bound_by(s, op, "http.request")?
+    for r in bound_by(s, op, "http.raw_body")? { skipped.push(r.clone()) }
+    let found: Vec<NamedType> = []
+    let inputs: Vec<std.meta.Expr> = []
+    for p in op.sig.params {
+        if skipped.contains(p.name) { continue }
+        if forms.contains(p.name) || several.contains(p.name) { text_fields(mut b, s, u, p.name, p.ty, mut inputs); continue }
+        let schema = if bodies.contains(p.name) {
+            let text = schema_of(s, p.ty, "", mut found)
+            std.meta.str_lit(mut b, text)
+        } else { text_schema(mut b, s, u, p.ty, "") }
+        inputs.push(input_expr(mut b, u, p.name, "", schema, true))
+    }
+    let (kind, response) = response_of(s, op.sig.return_type, mut found)
+    let errors = error_statuses(mut b, s, u, op.sig.fails)
+
+    // Describing a type can turn up more of them.
+    let types: Vec<std.meta.Expr> = []
+    let at: u64 = 0
+    while at < found.len() {
+        let ty = found[at].ty
+        let key = std.meta.str_lit(mut b, found[at].key)
+        let label = std.meta.str_lit(mut b, found[at].name)
+        at += 1
+        let names = choices_of(s, ty)
+        if names != "" {
+            let names_e = std.meta.str_lit(mut b, names)
+            types.push(call(mut b, u.enum_type, [ty], [key, label, names_e]))
+            continue
+        }
+        let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { continue }
+        let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { continue }
+        let args = arguments(s, ty)
+        let known: Vec<std.meta.Expr> = []
+        for f in fields {
+            if f.private { continue }
+            let field_ty = concrete(mut b, mut s, f.ty, args)
+            let schema = field_schema(mut b, s, u, f, field_ty, mut found)?
+            known.push(input_expr(mut b, u, "", f.name, schema, !is_optional(s, f, field_ty)))
+        }
+        let all = list(mut b, known)
+        types.push(call(mut b, u.object_type, [ty], [key, label, all]))
+    }
+
+    let service = std.meta.str_lit(mut b, std.meta.def_info(s, s.target).name)
+    let service_doc = std.meta.str_lit(mut b, doc)
+    let op_doc = std.meta.str_lit(mut b, op.doc)
+    let signed_in = std.meta.bool_lit(mut b, !demands.is_empty())
+    let role_exprs: Vec<std.meta.Expr> = []
+    for r in roles { role_exprs.push(std.meta.str_lit(mut b, r)) }
+    let roles_e = list(mut b, role_exprs)
+    let policy_e = std.meta.bool_lit(mut b, policy)
+    let per_minute_e = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: per_minute })
+    let hidden_e = std.meta.bool_lit(mut b, hidden)
+    let inputs_e = list(mut b, inputs)
+    let kind_e = std.meta.str_lit(mut b, kind)
+    let response_e = std.meta.str_lit(mut b, response)
+    let errors_e = list(mut b, errors)
+    let types_e = list(mut b, types)
+    call(mut b, u.details, [], [
+        service, service_doc, op_doc, signed_in, roles_e, policy_e, per_minute_e, hidden_e, inputs_e, kind_e, response_e, errors_e, types_e,
+    ])
+}
+
+/// Makes the API in `plan` able to describe itself. `{T}.Routes.push_endpoints` adds an endpoint's
+/// details when asked to, and `{T}.App.routes` answers with the description in place of routes.
+priv fn document(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return plan.clone() }
+    let docs = std.meta.declared_use(s, "spatter.docs")?
+    if attrs.any({ a => a.by.id == docs.id }) {
+        fail std.meta.Refused { field: "", reason: "`@spatter.docs` goes on an endpoint" }
+    }
+    let u = doc_uses(s)?
+    let make_endpoint = std.meta.declared_use(s, "http.internal.make_endpoint")?
+    let make_contract = std.meta.declared_use(s, "http.internal.make_contract")?
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let known = s.clone()
+    known.types = types.clone()
+    let table: Option<std.meta.Ty> = .None
+    for i in 0..exprs.len() {
+        let std.meta.ExprNode.Call { callee, type_args, args, has_member, member } = exprs[i] else { continue }
+        if callee.id == make_contract.id { table = .Some(type_args[0]) }
+        if callee.id != make_endpoint.id { continue }
+        let name = match exprs[args[0].value.id] { .Str { value } => value.clone(), .Lit { lit: .Str { value } } => value.clone(), _ => "" }
+        let .Some(op) = ops.find({ o => o.sig.name == name }) else { fail refuse_op(name, "spatter can't describe this endpoint") }
+        let prefix = std.meta.param(mut b, 0u32)
+        let asked = call(mut b, u.describing, [], [prefix])
+        let details = details_expr(mut b, mut known, u, op)?
+        let nothing = std.meta.str_lit(mut b, "")
+        let extra = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond: asked, then_branch: details, else_branch: nothing })
+        let last = args.len() - 1
+        let errors = call(mut b, u.with_details, [], [args[last].value, extra])
+        let changed = args.clone()
+        changed[last] = std.meta.CallArg { convention: args[last].convention, value: errors }
+        b.exprs[i] = std.meta.ExprNode.Call { callee, type_args: type_args.clone(), has_member, member: member.clone(), args: changed }
+    }
+    let .Some(routes) = table else { fail std.meta.Refused { field: "", reason: "spatter can't describe this service" } }
+
+    let out: Vec<std.meta.Item> = []
+    for item in items {
+        let std.meta.Item.Layer { name, params, needs, ops: fns, target } = item else { out.push(item.clone()); continue }
+        let changed: Vec<std.meta.ImplFn> = []
+        for f in fns {
+            if f.name != "routes" { changed.push(f.clone()); continue }
+            let builder = std.meta.local(mut b, "b")
+            let asked = call(mut b, u.asks, [], [builder])
+            let again = std.meta.local(mut b, "b")
+            let describe = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: u.describe, type_args: [routes], has_member: false, member: "", args: [std.meta.inout_arg(again)],
+            })
+            let answer = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: describe })
+            let body = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond: asked, then_branch: answer, else_branch: f.body })
+            changed.push(std.meta.ImplFn { name: f.name.clone(), overflow: f.overflow, body })
+        }
+        out.push(std.meta.Item.Layer { name: name.clone(), params: params.clone(), needs: needs.clone(), ops: changed, target })
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: out }
+}
