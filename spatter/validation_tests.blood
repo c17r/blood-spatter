@@ -1,0 +1,248 @@
+/// What clients are told about bodies an API refuses.
+namespace spatter
+
+priv type ShortText = str where self.len() > 0 && self.len() <= 10
+priv type Even = u32 where self % 2 == 0
+priv type Stars = u8 where 1 <= self && self <= 5
+priv type Ratio = f64 where self > 0.0 && self < 1.0
+priv type Code = str where self.len() == 4
+priv type Filled = str where self != ""
+priv type Handle = str where self.starts_with("@")
+
+@derive(std.Json, Copy)
+priv enum Size { Small, Medium, ExtraLarge }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "lowercase")
+priv enum Level { Low, High }
+
+@derive(std.Json)
+priv struct Place { pub city: ShortText, pub zip: Code, pub note: Option<str> }
+
+@derive(std.Json)
+priv struct Order {
+    pub name: ShortText,
+    @spatter.validation(message: "Pick 1 to 5 stars") pub stars: Stars,
+    pub ratio: Ratio,
+    pub via: Filled,
+    pub size: Size,
+    pub level: Level,
+    pub place: Place,
+    pub stops: Vec<Place>,
+    pub gift: bool = false,
+    pub note: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Renamed {
+    pub first_name: ShortText,
+    @std.Json(rename: "x-count") pub count: Even,
+    @std.Json(alias: "nick") pub handle: Handle,
+    @std.Json(default: true) pub extra: u32,
+    pub last_name: ShortText,
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+priv struct Strict { pub n: u8 }
+
+@derive(std.Json)
+priv struct Branch { pub label: ShortText, pub children: Vec<Branch> }
+
+@derive(std.Json)
+priv struct Tags { pub tags: Vec<str>, pub sizes: Vec<Size>, pub counts: Vec<u8>, pub pairs: Vec<Vec<i32>> }
+
+@derive(spatter.Api)
+@http.api(prefix: "/v1")
+priv service Desk {
+    @http.post(path: "/orders")
+    @http.body(order)
+    fn order(order: Order) -> str
+
+    @http.post(path: "/renamed")
+    @http.body(renamed)
+    fn renamed(renamed: Renamed) -> str
+
+    @http.post(path: "/strict")
+    @http.body(strict)
+    fn strict(strict: Strict) -> str
+
+    @http.post(path: "/branch")
+    @http.body(branch)
+    fn branch(branch: Branch) -> str
+
+    @http.post(path: "/tags")
+    @http.body(tags)
+    fn tags(tags: Tags) -> str
+
+    @http.put(path: "/many/{id}")
+    @http.body(places)
+    fn many(id: u64, places: Vec<Place>) -> str
+}
+
+priv layer Desk.Fake: Desk {
+    fn order(order: Order) -> str { "ordered" }
+    fn renamed(renamed: Renamed) -> str { "renamed" }
+    fn strict(strict: Strict) -> str { "strict" }
+    fn branch(branch: Branch) -> str { "branch" }
+    fn tags(tags: Tags) -> str { "tags" }
+    fn many(id: u64, places: Vec<Place>) -> str { "many $id" }
+}
+
+@derive(spatter.Api)
+priv service Drawer {
+    @http.post(path: "/strict")
+    @http.body(strict)
+    fn strict(strict: Strict) -> str
+}
+
+priv layer Drawer.Fake: Drawer { fn strict(strict: Strict) -> str { "strict" } }
+
+@derive(spatter.Api)
+priv service Office {
+    @http.mount(path: "/desks/{id}")
+    fn desk(id: u64, mut r: http.At<Drawer.Routes>) -> http.Response
+}
+
+priv layer Office.Fake: Office needs { Drawer } {
+    fn desk(id: u64, mut r: http.At<Drawer.Routes>) -> http.Response { Drawer.handle(mut r) }
+}
+
+priv fn post(path: str, json: str) -> (u16, str) {
+    provide { Desk.Fake, Desk.App } {
+        let method: http.Method = if path.starts_with("/v1/many") { .Put } else { .Post }
+        let res = http.call(method, path, "Content-Type: application/json\r\n", json)
+        (res.status, std.bytes.to_str(res.body.as_bytes()) ?? "")
+    }
+}
+
+/// The `errors` of a `422` as `path: message` lines, sorted, or everything else as it is.
+priv fn errors_of(path: str, json: str) -> str {
+    let (status, body) = post(path, json)
+    if status != 422 { return "$status $body" }
+    let refused = std.json.decode<InvalidBody>(body) catch { std.json.Bad { .. } => return "not an error body: $body" }
+    let found: Vec<str> = []
+    if !refused.problem.detail.is_empty() { found.push(refused.problem.detail.clone()) }
+    for at in refused.errors.keys() { for m in refused.errors.lookup(at) ?? [] { found.push("$at: $m") } }
+    found.sort()
+    lines(found)
+}
+
+priv fn lines(all: [str]) -> str {
+    let out = ""
+    for l in all { if !out.is_empty() { out.push("\n") }; out.push(l) }
+    out
+}
+
+const GOOD_PLACE: str = r#"{"city":"Bonn","zip":"5311"}"#
+
+test "a valid body is passed on" {
+    let order = r#"{"name":"Ada","stars":3,"ratio":0.5,"via":"web","size":"Small","level":"high","place":PLACE,"stops":[PLACE],"note":null}"#
+    assert post("/v1/orders", order.replace("PLACE", GOOD_PLACE)).0 == 200
+    assert post("/v1/many/7", "[$GOOD_PLACE]").0 == 200
+}
+
+test "an empty object lists every required field" {
+    assert errors_of("/v1/orders", "{}") == "level: is required\nname: is required\nplace: is required\nratio: is required\nsize: is required\nstars: Pick 1 to 5 stars\nstops: is required\nvia: is required"
+}
+
+test "every invalid field is listed at once" {
+    let order = r#"{"name":"","stars":9,"ratio":1,"size":"Tiny","level":"x","place":{"city":"a town with a long name","zip":"1"},"stops":[PLACE,{"city":"Bonn"},{"city":7,"zip":"5311","note":7}],"gift":"yes","via":"","note":""}"#
+    assert errors_of("/v1/orders", order.replace("PLACE", GOOD_PLACE)) == lines([
+        "gift: must be true or false",
+        "level: must be one of low, high",
+        "name: must be 1 to 10 characters",
+        "place.city: must be 1 to 10 characters",
+        "place.zip: must be exactly 4 characters",
+        "ratio: must be more than 0.0 and less than 1.0",
+        "size: must be one of Small, Medium, ExtraLarge",
+        "stars: Pick 1 to 5 stars",
+        "stops[1].zip: is required",
+        "stops[2].city: must be text",
+        "stops[2].note: must be text",
+        "via: must not be empty",
+    ])
+}
+
+test "values of the wrong type say what is expected" {
+    let order = r#"{"name":1,"stars":"3","ratio":"x","via":false,"size":1,"level":null,"place":[],"stops":{},"gift":null,"note":4}"#
+    assert errors_of("/v1/orders", order) == lines([
+        "gift: must be true or false",
+        "level: must be one of low, high",
+        "name: must be text",
+        "note: must be text",
+        "place: must be an object",
+        "ratio: must be a number more than 0.0 and less than 1.0",
+        "size: must be one of Small, Medium, ExtraLarge",
+        "stars: Pick 1 to 5 stars",
+        "stops: must be a list",
+        "via: must be text",
+    ])
+}
+
+test "fields go by their JSON names" {
+    assert errors_of("/v1/renamed", r#"{"firstName":"","x-count":2,"handle":"ada"}"#) == "firstName: must be 1 to 10 characters\nhandle: is not valid\nlastName: is required"
+    assert errors_of("/v1/renamed", r#"{"firstName":"Ada","x-count":3,"handle":"@ada","lastName":"L"}"#) == "x-count: is not valid"
+    assert errors_of("/v1/renamed", r#"{"firstName":"","x-count":3,"handle":"@ada","lastName":""}"#) == "firstName: must be 1 to 10 characters\nlastName: must be 1 to 10 characters\nx-count: is not valid"
+    assert errors_of("/v1/renamed", "{}") == "firstName: is required\nhandle: is required\nlastName: is required\nx-count: is required"
+}
+
+test "a field given under its other name is not called missing" {
+    assert errors_of("/v1/renamed", r#"{"firstName":"","x-count":2,"nick":"@ada","lastName":"L"}"#) == "firstName: must be 1 to 10 characters"
+    assert errors_of("/v1/renamed", r#"{"firstName":"","x-count":2,"nick":"ada","lastName":"L"}"#) == "firstName: must be 1 to 10 characters\nhandle: is not valid"
+}
+
+test "a field given twice or not allowed is named" {
+    assert errors_of("/v1/strict", r#"{"n":1,"n":2}"#) == "n: is given more than once"
+    assert errors_of("/v1/strict", r#"{"n":1,"m":2}"#) == "m: is not a known field"
+}
+
+test "a type that contains itself is followed as far as it can be" {
+    assert errors_of("/v1/branch", r#"{"label":"","children":[{"label":"a","children":[]},{"label":"","children":[]}]}"#) == "children[1]: is not valid\nlabel: must be 1 to 10 characters"
+}
+
+test "a body that is a list names the element" {
+    assert errors_of("/v1/many/7", "[$GOOD_PLACE,{}]") == "[1].city: is required\n[1].zip: is required"
+    assert errors_of("/v1/many/7", "{}") == "The request body must be a list."
+    assert errors_of("/v1/orders", "[]") == "The request body must be an object."
+}
+
+test "plain values in a list are checked too" {
+    assert errors_of("/v1/tags", r#"{"tags":["a",1],"sizes":["Small","Huge"],"counts":[1,-1],"pairs":[[1],["x"]]}"#) == lines([
+        "counts[1]: must be a whole number from 0 to 255",
+        "pairs[1][0]: must be a whole number",
+        "sizes[1]: must be one of Small, Medium, ExtraLarge",
+        "tags[1]: must be text",
+    ])
+}
+
+test "a mounted API explains its bodies too" {
+    provide { Drawer.Fake, Office.Fake, Office.App } {
+        let res = http.call(.Post, "/desks/3/strict", "Content-Type: application/json\r\n", "{}")
+        let body = std.bytes.to_str(res.body.as_bytes()) ?? ""
+        assert res.status == 422 && body.contains("\"errors\":{\"n\":[\"is required\"]}")
+    }
+}
+
+test "text that is not JSON gets one plain sentence" {
+    assert errors_of("/v1/orders", "{\"name\":") == "The request body is not valid JSON."
+    assert errors_of("/v1/orders", "") == "The request needs a JSON body."
+}
+
+test "length counts bytes, and the message says so when that matters" {
+    assert errors_of("/v1/branch", r#"{"label":"éééééé","children":[]}"#) == "label: is too long: accents and emoji count as more than one character"
+}
+
+test "answers never repeat what was sent" {
+    let (_, body) = post("/v1/orders", r#"{"name":"hunter2hunter2","stars":77,"size":"hunter2"}"#)
+    assert !body.contains("hunter2") && !body.contains("77")
+}
+
+test "a long list of invalid elements gets a short answer" {
+    let items = "["
+    for i in 0..5000u64 { if i > 0 { items.push(",") }; items.push("{}") }
+    items.push("]")
+    let (status, body) = post("/v1/many/7", items)
+    assert status == 422 && body.len() < 10000 && body.contains("Only the first 100 invalid fields are listed.")
+}

@@ -1,6 +1,6 @@
 # Spatter product spec
 
-Status: **approved**. Milestone 1 of version 1 is built.
+Status: **approved**. Milestones 1 and 2 of version 1 are built.
 
 Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
 
@@ -91,6 +91,8 @@ test "an invalid todo is refused" {
     provide { Todos.Memory, Todos.App, spatter.Defaults } {
         let bad = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "", "priority": 9}"#)
         assert bad.status == 422
+        let body = std.bytes.to_str(bad.body.as_bytes()) ?? ""
+        assert body.contains(r#""errors":{"title":["must be 1 to 80 characters"],"priority":["must be between 1 and 5"]}"#)
     }
 }
 ```
@@ -100,7 +102,7 @@ test "an invalid todo is refused" {
 - **`layer Todos.Memory`** is the implementation. Swap it for one that uses `sql` without touching the API.
 - **`provide { .. }`** in `main` is the app setup. It replaces ASP.NET's `builder.Services` and `app.Use...`. The last layer listed sees the request first, so `spatter.Defaults` goes last.
 
-Sending `{"title": "", "priority": 9}` answers `422` and names every invalid field (exact wording to be settled while building):
+Sending `{"title": "", "priority": 9}` answers `422` and names every invalid field:
 
 ```json
 {
@@ -110,6 +112,16 @@ Sending `{"title": "", "priority": 9}` answers `422` and names every invalid fie
     "title": ["must be 1 to 80 characters"],
     "priority": ["must be between 1 and 5"]
   }
+}
+```
+
+The messages come from the rules. To word one yourself, put it on the field:
+
+```blood
+@derive(std.Json)
+pub struct NewTodo {
+    @spatter.validation(message: "Give the todo a title of up to 80 characters") pub title: Title,
+    pub priority: Priority,
 }
 ```
 
@@ -193,7 +205,7 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 **Order of work**
 
 1. Pipeline, defaults, errors, config (**done**)
-2. Validation
+2. Validation (**done**)
 3. Sign-in, permissions, rate limits, CORS
 4. API docs
 5. Starter app, `spatter new`, `spatter dev`, guides (including "Coming from ASP.NET")
@@ -216,13 +228,14 @@ Not planned: a Blazor-style UI.
 - **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The docs will show how to run Spatter under a supervisor that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
 - **Upgrades will break things.** Each Spatter release targets one Blood release, starting with 0.0.22. Blood's `dev` branch has already renamed `Todos.App` to `Todos.Http.App`.
+- **Rules can't be used everywhere yet.** Blood 0.0.22 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
 
 ## Decisions made
 
 1. **Endpoints are open by default**, as in ASP.NET. Sign-in is something an app adds.
 2. **Middleware runs in Blood's order.** The last layer listed sees the request first. ASP.NET is the reverse, so the "Coming from ASP.NET" guide covers it.
-3. **Validation reports every invalid field at once**, with readable messages. Blood alone stops at the first.
+3. **Validation reports every invalid field at once**, with readable messages generated from the rules. `@spatter.validation(message: "..")` replaces the message of one field. Blood alone stops at the first.
 4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.App`.
 
 5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
@@ -239,4 +252,4 @@ On Blood 0.0.22 and macOS, throwaway prototypes confirmed:
 
 **Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. The docs will only show `spatter.Api`, and closing this properly is part of the sign-in work.
 
-Not yet tried: whole-service `@spatter.auth`, reporting every invalid field at once, sign-in with real tokens, `spatter dev`, and anything on Linux.
+Not yet tried: whole-service `@spatter.auth`, sign-in with real tokens, `spatter dev`, and anything on Linux.

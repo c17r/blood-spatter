@@ -1,17 +1,19 @@
 /// The derive that turns a `service` into an HTTP API.
 ///
-/// Covers [[spatter.Api]], [[spatter.ApiAttrs]].
+/// Covers [[spatter.Api]].
 namespace spatter
 
 /// Turns a `service` into an HTTP API. For `service Todos` it generates `Todos.App`, the layer that
 /// answers requests, and `Todos.Client`, a typed client for tests and other programs.
 ///
-/// Operations are described with blood's own `@http.get`, `@http.body` and the rest, and the code
+/// Operations are described with blood's own `@http.get`, `@http.body` and the rest, and
+/// `@http.api(prefix: "/api")` on the service puts a path in front of all of them. The code
 /// comes from `http.Api`. `outputs` and `uses` therefore repeat what `http.Api` declares in the
-/// release spatter targets, and have to be updated with it.
+/// release spatter targets, and have to be updated with it. What spatter adds is
+/// the explanation of a refused JSON body (see `validation.blood`).
 @deriver(
     spatter.derive_api,
-    attrs: spatter.ApiAttrs,
+    attr_owner: spatter.validation,
     outputs: [
         "struct {T}.Routes",
         "enum {T}.Route",
@@ -146,18 +148,24 @@ namespace spatter
         http.internal.client_recv_with_text,
         http.internal.client_recv_with_bytes,
         http.internal.client_recv_with_json,
+        std.Option,
+        std.json.Cursor,
+        spatter.Invalid,
+        spatter.internal.Element,
+        spatter.internal.Expected,
+        spatter.internal.anything,
+        spatter.internal.child,
+        spatter.internal.cursor,
+        spatter.internal.decode,
+        spatter.internal.element_path,
+        spatter.internal.element_value,
+        spatter.internal.elements,
+        spatter.internal.field,
+        spatter.internal.gather,
+        spatter.internal.key,
+        spatter.internal.object,
+        spatter.internal.path,
+        spatter.internal.refuse,
     ],
 )
 pub trait spatter.Api {}
-
-/// What `@spatter.Api(..)` accepts on a service.
-pub struct spatter.ApiAttrs {
-    /// Path put in front of every route, such as `/api`.
-    pub prefix: str = "/",
-    /// What the API is for. Defaults to the first line of the service's doc comment.
-    pub description: str = "",
-}
-
-/// Compile-time deriver for `@derive(spatter.Api)`.
-@budget(max_steps: 16000000)
-pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan { http.derive_api(s) }

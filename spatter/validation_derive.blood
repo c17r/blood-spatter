@@ -1,0 +1,318 @@
+/// Compile-time half of `validation.blood`: the walk over a request type's fields that
+/// [[spatter.Api]] generates for each `@http.body`, and the wording of rules it can read.
+namespace spatter
+
+/// Deepest nesting of objects and lists the walk follows. Further down, or where a type contains
+/// itself, the containing field is reported as a whole.
+priv const MAX_WALK: u64 = 6
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, types: Vec<std.meta.Ty>, args: Vec<std.meta.Expr>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee, type_args: types.clone(), has_member: false, member: "", args: [std.meta.read_arg(a) for a in args],
+    })
+}
+
+priv fn list(mut b: std.meta.Builder, items: Vec<std.meta.Expr>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.List { items: [std.meta.ListItem.Value { expr: i } for i in items], clause: .None })
+}
+
+priv fn named(mut b: std.meta.Builder, def: std.meta.Def, args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: args.clone() })
+}
+
+/// What one side of a comparison with `self` says: `at least 1`, `less than 10`.
+priv enum Bound { AtLeast(str), MoreThan(str), AtMost(str), LessThan(str) }
+
+priv fn is_number(text: str) -> bool { try { let _ = std.num.parse_f64(text)?; true } catch { std.Malformed { .. } => false } }
+
+priv fn bound_of(part: str) -> Option<Bound> {
+    for op in ["<=", ">=", "<", ">"] {
+        let sides = part.split(" $op ")
+        if sides.len() == 2 {
+            let left = sides[0].trim()
+            let right = sides[1].trim()
+            if left == "self" && is_number(right) {
+                return .Some(match op { "<=" => .AtMost(right), ">=" => .AtLeast(right), "<" => .LessThan(right), _ => .MoreThan(right) })
+            }
+            if right == "self" && is_number(left) {
+                return .Some(match op { "<=" => .AtLeast(left), ">=" => .AtMost(left), "<" => .MoreThan(left), _ => .LessThan(left) })
+            }
+        }
+    }
+    .None
+}
+
+/// A refined type's rule as the end of a sentence that starts with "must": `be between 1 and 5`.
+/// Empty when it isn't a plain range, because a rule half explained is misleading.
+priv fn rule_words(rule: str) -> str {
+    if rule == "self != \"\"" { return "not be empty" }
+    let low = ""
+    let high = ""
+    let low_value = ""
+    let high_value = ""
+    let inclusive = true
+    for part in rule.split(" && ") {
+        let .Some(bound) = bound_of(part) else { return "" }
+        match bound {
+            .AtLeast(n) => { if low != "" { return "" }; low = "at least $n"; low_value = n.clone() },
+            .MoreThan(n) => { if low != "" { return "" }; low = "more than $n"; inclusive = false },
+            .AtMost(n) => { if high != "" { return "" }; high = "at most $n"; high_value = n.clone() },
+            .LessThan(n) => { if high != "" { return "" }; high = "less than $n"; inclusive = false },
+        }
+    }
+    if low != "" && high != "" {
+        if inclusive { "be between $low_value and $high_value" } else { "be $low and $high" }
+    } else { "be $low$high" }
+}
+
+/// A type in words, for "must be ..".
+priv fn noun_of(s: std.meta.Schema, ty: std.meta.Ty, ranged: bool) -> str {
+    match s.types[ty.id] {
+        .Str => "text",
+        .Bool => "true or false",
+        .Scalar { kind } => match kind {
+            .U8 => if ranged { "a whole number" } else { "a whole number from 0 to 255" },
+            .U16 => if ranged { "a whole number" } else { "a whole number from 0 to 65535" },
+            .I8 => if ranged { "a whole number" } else { "a whole number from -128 to 127" },
+            .I16 => if ranged { "a whole number" } else { "a whole number from -32768 to 32767" },
+            .U32 | .U64 => if ranged { "a whole number" } else { "a whole number, 0 or more" },
+            .I32 | .I64 => "a whole number",
+            .F16 | .F32 | .F64 => "a number",
+            .Bool => "true or false",
+        },
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.Vec" { return "a list" }
+            if info.shape is .Struct { .. } { "an object" } else { "" }
+        },
+        _ => "",
+    }
+}
+
+/// The names of an enum whose variants hold nothing, with commas between them. Empty for others.
+priv fn choices_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return "" }
+    let std.meta.DefShape.Enum { variants, .. } = std.meta.def_info(s, def).shape else { return "" }
+    let out = ""
+    for v in variants {
+        if v.fields.len() > 0 { return "" }
+        if out != "" { out.push(",") }
+        out.push(v.name)
+    }
+    out
+}
+
+/// The single type argument of `ty` when it is a `path<..>`.
+priv fn argument_of(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> Option<std.meta.Ty> {
+    if s.types[ty.id] is .Named { def, args } {
+        let info = std.meta.def_info(s, def)
+        if args.len() == 1 && (info.path == path || info.generic_path == path) { return .Some(args[0]) }
+    }
+    .None
+}
+
+/// The runtime helpers and types generated code names.
+priv struct WalkUses {
+    priv decode: std.meta.Def, priv refuse: std.meta.Def, priv cursor: std.meta.Def, priv child: std.meta.Def,
+    priv field: std.meta.Def, priv object: std.meta.Def, priv elements: std.meta.Def, priv element: std.meta.Def,
+    priv element_value: std.meta.Def, priv element_path: std.meta.Def, priv gather: std.meta.Def, priv path: std.meta.Def,
+    priv expected: std.meta.Def, priv invalid: std.meta.Def, priv cursor_type: std.meta.Def, priv option: std.meta.Def,
+    priv vec: std.meta.Def, priv anything: std.meta.Def, priv key: std.meta.Def,
+}
+
+priv fn walk_uses(s: std.meta.Schema) -> WalkUses fails { std.meta.Refused } {
+    WalkUses {
+        decode: std.meta.declared_use(s, "spatter.internal.decode")?,
+        refuse: std.meta.declared_use(s, "spatter.internal.refuse")?,
+        cursor: std.meta.declared_use(s, "spatter.internal.cursor")?,
+        child: std.meta.declared_use(s, "spatter.internal.child")?,
+        field: std.meta.declared_use(s, "spatter.internal.field")?,
+        object: std.meta.declared_use(s, "spatter.internal.object")?,
+        elements: std.meta.declared_use(s, "spatter.internal.elements")?,
+        element: std.meta.declared_use(s, "spatter.internal.Element")?,
+        element_value: std.meta.declared_use(s, "spatter.internal.element_value")?,
+        element_path: std.meta.declared_use(s, "spatter.internal.element_path")?,
+        gather: std.meta.declared_use(s, "spatter.internal.gather")?,
+        path: std.meta.declared_use(s, "spatter.internal.path")?,
+        expected: std.meta.declared_use(s, "spatter.internal.Expected")?,
+        invalid: std.meta.declared_use(s, "spatter.Invalid")?,
+        cursor_type: std.meta.declared_use(s, "std.json.Cursor")?,
+        option: std.meta.declared_use(s, "std.Option")?,
+        vec: std.meta.declared_use(s, "std.Vec")?,
+        key: std.meta.declared_use(s, "spatter.internal.key")?,
+        anything: std.meta.declared_use(s, "spatter.internal.anything")?,
+    }
+}
+
+priv fn bind(mut b: std.meta.Builder, name: str) -> std.meta.Pat { std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: name.clone() }) }
+
+/// Compile-time deriver for `@derive(spatter.Api)`.
+@budget(max_steps: 16000000)
+pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        refuse_options(s)?
+        explain_bodies(s, http.derive_api(s))?
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// Blood checks an attribute's arguments where a derive reads them, and nothing reads these.
+priv fn refuse_options(s: std.meta.Schema) fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { attrs, .. } = std.meta.def_info(s, s.target).shape else { return }
+    for a in attrs {
+        if a.by.id == s.trait_def.id && a.args.len() > 0 {
+            fail std.meta.Refused { field: "", reason: "`spatter.Api` has no options: write `@http.api(prefix: \"/api\")`" }
+        }
+    }
+}
+
+/// Turns each `http.internal.body_json<T>(req)?` of the API in `plan` into
+///
+///     match spatter.internal.decode<T>(req) {
+///         .Some(body) => move body,
+///         .None => spatter.internal.refuse<T>(req, <everything invalid in it>)?,
+///     }
+priv fn explain_bodies(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let u = walk_uses(s)?
+    let body_json = std.meta.declared_use(s, "http.internal.body_json")?
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    for i in 0..exprs.len() {
+        let std.meta.ExprNode.Propagate { value } = exprs[i] else { continue }
+        let std.meta.ExprNode.Call { callee, type_args, args, .. } = exprs[value.id] else { continue }
+        if callee.id != body_json.id { continue }
+        let ty = type_args[0]
+        let req = args[0].value
+
+        let decoded = call(mut b, u.decode, [ty], [req])
+        let name = "body_$i"
+        let name_pat = bind(mut b, name)
+        let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+            ty: u.option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: name_pat }],
+        })
+        let none = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.option, variant: "None", fields: [] })
+        let body = std.meta.local(mut b, name)
+        let moved = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: body })
+        let top = call(mut b, u.cursor, [], [req])
+        let at = std.meta.str_lit(mut b, "")
+        let found = walk(mut b, s, u, ty, top, at, 0, [])?
+        let noun = std.meta.str_lit(mut b, noun_of(s, ty, false))
+        let refuse = call(mut b, u.refuse, [ty], [req, noun, found])
+        let refused = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: refuse })
+        let no_guard = std.meta.bool_lit(mut b, true)
+        b.exprs[i] = std.meta.ExprNode.Match { scrutinee: decoded, arms: [
+            std.meta.MatchArm { pat: some, has_guard: false, guard: no_guard, body: moved },
+            std.meta.MatchArm { pat: none, has_guard: false, guard: no_guard, body: refused },
+        ] }
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: items.clone() }
+}
+
+/// Everything invalid in `value`, a `ty` at path `at`: an expression of type `Vec<Invalid>`. Only
+/// objects and lists have anything to add to what their own field says.
+priv fn walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    if depth >= MAX_WALK { return list(mut b, []) }
+    if argument_of(s, ty, "std.Option") is .Some(inner) { return walk(mut b, s, u, inner, value, at, depth, seen)? }
+    if argument_of(s, ty, "std.Vec") is .Some(elem) { return walk_list(mut b, s, u, elem, value, at, depth, seen)? }
+    let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return list(mut b, []) }
+    if seen.contains(def.id) { return list(mut b, []) }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return list(mut b, []) }
+    let within = seen.clone()
+    within.push(def.id)
+
+    let here = "value_${b.exprs.len()}"
+    let path = "at_${b.exprs.len()}"
+    let checks: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.private { continue }
+        let optional = argument_of(s, f.ty, "std.Option")
+        let plain = optional ?? f.ty
+        let refined = f.refined.clone()
+        if refined is .None { if s.types[plain.id] is .Named { def: d, .. } { if std.meta.def_info(s, d).shape is .Refined { refined: r } { refined = .Some(r.clone()) } } }
+        let base = match refined { .Some(r) => r.base, .None => plain }
+        let words = match refined { .Some(r) => rule_words(r.rule), .None => "" }
+        let noun = noun_of(s, base, words != "")
+        let message = std.meta.attr_str(f.attrs, "message", "")?
+        let has_rule = refined is .Some(_)
+        let required = optional is .None && f.default is .Required
+        let noun_e = std.meta.str_lit(mut b, noun)
+        let words_e = std.meta.str_lit(mut b, words)
+        let choices_e = std.meta.str_lit(mut b, choices_of(s, base))
+        let has_rule_e = std.meta.bool_lit(mut b, has_rule)
+        let optional_e = std.meta.bool_lit(mut b, optional is .Some(_))
+        let required_e = std.meta.bool_lit(mut b, required)
+        let message_e = std.meta.str_lit(mut b, message)
+        let expected = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: u.expected, type_args: [], fields: [
+            std.meta.FieldInit { name: "noun", value: noun_e },
+            std.meta.FieldInit { name: "rule", value: words_e },
+            std.meta.FieldInit { name: "choices", value: choices_e },
+            std.meta.FieldInit { name: "refined", value: has_rule_e },
+            std.meta.FieldInit { name: "optional", value: optional_e },
+            std.meta.FieldInit { name: "required", value: required_e },
+            std.meta.FieldInit { name: "message", value: message_e },
+        ] })
+        let below = field_walk(mut b, s, u, ty, plain, f.name, here, path, depth, within)?
+        let value_l = std.meta.local(mut b, here)
+        let at_l = std.meta.local(mut b, path)
+        let name = std.meta.str_lit(mut b, f.name)
+        let holds = std.meta.push_expr(mut b, match refined {
+            .Some(r) => std.meta.ExprNode.Def { target: r.holds, type_args: [] },
+            .None => std.meta.ExprNode.Def { target: u.anything, type_args: [base] },
+        })
+        checks.push(call(mut b, u.field, [ty, base], [value_l, at_l, name, expected, holds, below]))
+    }
+    let value_l = std.meta.local(mut b, here)
+    let at_l = std.meta.local(mut b, path)
+    let all = list(mut b, checks)
+    let object = call(mut b, u.object, [ty], [value_l, at_l, all])
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let with_at = std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: str_ty, value: at, name: path, body: object })
+    let cursor = named(mut b, u.cursor_type, [])
+    let cursor_ty = named(mut b, u.option, [cursor])
+    std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: cursor_ty, value, name: here, body: with_at })
+}
+
+/// The walk into field `name` of the `ty` in local `here`, whose path is in local `path`.
+priv fn field_walk(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, ty: std.meta.Ty, plain: std.meta.Ty, name: str, here: str, path: str, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    let value_l = std.meta.local(mut b, here)
+    let at_l = std.meta.local(mut b, path)
+    let name_e = std.meta.str_lit(mut b, name)
+    let name_e2 = std.meta.str_lit(mut b, name)
+    let key = call(mut b, u.key, [ty], [name_e])
+    let key2 = call(mut b, u.key, [ty], [name_e2])
+    let value = call(mut b, u.child, [], [value_l, key])
+    let at = call(mut b, u.path, [], [at_l, key2])
+    walk(mut b, s, u, plain, value, at, depth + 1, seen)?
+}
+
+/// `let found = []; for item in elements<elem>(value, at) { gather(mut found, item, <walk of item>) }; found`
+priv fn walk_list(mut b: std.meta.Builder, s: std.meta.Schema, u: WalkUses, elem: std.meta.Ty, value: std.meta.Expr, at: std.meta.Expr, depth: u64, seen: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    let item = "item_${b.exprs.len()}"
+    let found = "found_${b.exprs.len()}"
+    let item_l = std.meta.local(mut b, item)
+    let item_l2 = std.meta.local(mut b, item)
+    let item_value = call(mut b, u.element_value, [], [item_l])
+    let item_path = call(mut b, u.element_path, [], [item_l2])
+    let inner = walk(mut b, s, u, elem, item_value, item_path, depth + 1, seen)?
+    let found_l = std.meta.local(mut b, found)
+    let item_l3 = std.meta.local(mut b, item)
+    let gather = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: u.gather, type_args: [], has_member: false, member: "",
+        args: [std.meta.CallArg { convention: .Inout, value: found_l }, std.meta.read_arg(item_l3), std.meta.read_arg(inner)],
+    })
+    let noun = std.meta.str_lit(mut b, noun_of(s, elem, false))
+    let choices = std.meta.str_lit(mut b, choices_of(s, elem))
+    let elements = call(mut b, u.elements, [elem], [value, at, noun, choices])
+    let element_ty = named(mut b, u.element, [])
+    let binder = bind(mut b, item)
+    let each = std.meta.push_expr(mut b, std.meta.ExprNode.For { each: std.meta.ForExpr {
+        ty: element_ty, source: .Seq { access: .Read, seq: elements }, else_body: .None, binder, body: gather,
+    } })
+    let result = std.meta.local(mut b, found)
+    let block = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts: [each], has_tail: true, tail: result })
+    let invalid = named(mut b, u.invalid, [])
+    let vec_ty = named(mut b, u.vec, [invalid])
+    let empty = list(mut b, [])
+    std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: vec_ty, value: empty, name: found, body: block })
+}

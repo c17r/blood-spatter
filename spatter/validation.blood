@@ -1,0 +1,455 @@
+/// Explaining a refused JSON body: every invalid field at once, in words a person can act on.
+///
+/// Nothing here runs for a body that decodes. For one that doesn't, [[spatter.Api]] generates a
+/// walk over the fields of the request type (`validation_derive.blood`) out of the helpers below.
+/// They ask the type's own `std.Json` decoder about each part, so what they report agrees with what
+/// it accepts, whatever `@std.Json(..)` says about names and defaults.
+///
+/// Covers [[Invalid]], [[InvalidBody]], [[validation]].
+namespace spatter
+
+/// Sets the message a client gets when a field is missing or invalid, instead of the generated one:
+/// `@spatter.validation(message: "Give the todo a title") pub title: Title`.
+@deriver(spatter.derive_validation, attrs: spatter.ValidationAttrs)
+pub trait validation {}
+
+/// What `@spatter.validation(..)` accepts on a field.
+pub struct ValidationAttrs { pub message: str = "" }
+
+/// `@spatter.validation` is written on fields and never derived.
+pub fn spatter.derive_validation(s: std.meta.Schema) -> std.meta.DerivePlan {
+    .Refuse { field: "", reason: "write `@spatter.validation(message: \"..\")` on a field, not in `@derive(..)`" }
+}
+
+/// One invalid field: where it is (`address.city`, `items[2].name`) and what to do about it.
+@derive(Eq, Show)
+pub struct Invalid { pub path: str, pub message: str }
+
+/// The body of a `422` answer: RFC 9457 problem details, and messages by field.
+@derive(std.Json)
+pub struct InvalidBody {
+    @std.Json(flatten: true) pub problem: http.ProblemDetails,
+    @std.Json(omit_empty: true) pub errors: std.Map<str, Vec<str>>,
+}
+
+/// Most fields reported for one body, so a huge one can't ask for a huge answer.
+priv const MAX_INVALID: u64 = 100
+
+/// Longest text tried when working out which lengths a rule accepts.
+priv const MAX_PROBE: u64 = 4096
+
+/// Longest valid value of a request that is used as a sample of its field.
+priv const MAX_SAMPLE: u64 = 256
+
+/// How a field turned out. `key` is empty when its JSON key isn't known, and `sample` is JSON the
+/// field accepts, or empty when none was found.
+pub struct spatter.internal.Checked { priv key: str, priv required: bool, priv sample: str, priv message: str, priv invalid: Vec<Invalid> }
+
+/// An invalid element of a list: its path, its JSON, and what to say when the walk finds nothing.
+pub struct spatter.internal.Element { priv at: str, priv raw: Vec<u8>, priv message: str }
+
+/// What a field should hold. `noun` is its type in words, `rule` what a refined type adds (`be
+/// between 1 and 5`), `choices` an enum's names, and `message` the app's own wording for all of it.
+pub struct spatter.internal.Expected {
+    pub noun: str, pub rule: str, pub choices: str, pub refined: bool, pub optional: bool, pub required: bool, pub message: str,
+}
+
+/// `req`'s JSON body as a `T`, or `None` when it has to be refused.
+pub fn spatter.internal.decode<T: std.Json>(req: http.Request) -> Option<T> {
+    try { .Some(std.json.decode_bytes<T>(req.body_bytes())?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The top of `req`'s body, when it is JSON at all.
+pub fn spatter.internal.cursor(req: http.Request) -> Option<std.json.Cursor> from { req } {
+    let body = req.body_bytes()
+    if is_json(body) { .Some(std.json.Cursor.new(body)) } else { .None }
+}
+
+/// Refuses `req` with `422` and everything in `invalid`, or, when that is nothing, with what its
+/// body as a whole should be: `noun`.
+pub fn spatter.internal.refuse<T: std.Json>(req: http.Request, noun: str, invalid: Vec<Invalid>) -> T fails { http.Answered } {
+    let raw = req.body_bytes()
+    fail http.Answered { answer: refusal(raw, if is_json(raw) { mismatch<T>(raw, noun, "", "") } else { "" }, invalid) }
+}
+
+priv fn refusal(body: [u8], whole: str, invalid: Vec<Invalid>) -> http.Response {
+    let problem = http.ProblemDetails.from_status(422)
+    let errors: std.Map<str, Vec<str>> = std.Map.new()
+    if body.len() == 0 {
+        problem.detail = "The request needs a JSON body."
+    } else if !is_json(body) {
+        problem.detail = "The request body is not valid JSON."
+    } else {
+        if invalid.is_empty() { problem.detail = "The request body $whole." }
+        for i in invalid {
+            if errors.len() >= MAX_INVALID {
+                problem.detail = "Only the first $MAX_INVALID invalid fields are listed."
+                break
+            }
+            if i.path.is_empty() {
+                problem.detail = "The request body ${i.message}."
+            } else {
+                let all = errors.lookup(i.path) ?? []
+                all.push(i.message.clone())
+                errors.insert(i.path.clone(), all)
+            }
+        }
+    }
+    http.Response.problem_json(422, InvalidBody { problem, errors })
+}
+
+priv fn is_json(body: [u8]) -> bool {
+    try { let _ = std.json.decode_value_bytes(body, std.json.MAX_DEPTH)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn is_object(c: std.json.Cursor) -> bool {
+    try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+}
+
+priv fn is_null(c: std.json.Cursor) -> bool {
+    try { c.kind()? is .Null } catch { std.json.Bad { .. } => false }
+}
+
+/// Whether `raw` is a `B` that `holds`.
+priv fn satisfies<B: std.Json>(raw: [u8], holds: fn(B) -> bool) -> bool {
+    try { holds(std.json.decode_bytes<B>(raw)?) } catch { std.json.Bad { .. } => false }
+}
+
+priv fn accepts<T: std.Json>(raw: [u8]) -> bool {
+    try { let _ = std.json.decode_bytes<T>(raw)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn join_path(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+/// The JSON key of the field of `T` that `key` sets: `key` itself, or the main name when `key` is an
+/// alias. `None` for a key `T` doesn't know. Given twice, a key is an error at its field, for its
+/// type or for being there twice, while unknown keys are skipped or refused as unknown.
+priv fn canonical<T: std.Json>(key: str) -> Option<str> {
+    let k = std.json.encode(key)
+    try { let _ = std.json.decode<T>("{$k:0,$k:0}")?; .None } catch {
+        std.json.Bad { field, expected, found, .. } => if found is .Missing || expected == "a known field" { .None } else { field.clone() },
+    }
+}
+
+priv fn knows<T: std.Json>(key: str) -> bool { canonical<T>(key) is .Some(found) && found == key }
+
+/// `name` in each way `@std.Json(rename_all: ..)` may write it, starting with `name` itself.
+priv fn spellings(name: str) -> Vec<str> {
+    if !std.bytes.of_str(name).all({ b => b < 128 }) { return [name.clone()] }
+    let snake = ""
+    let after_lower = false
+    for b in std.bytes.of_str(name) {
+        let upper = b >= 'A' && b <= 'Z'
+        if upper && after_lower { snake.push("_") }
+        snake.push_byte(std.text.ascii_lower(b) & 127)
+        after_lower = !upper && b != '_'
+    }
+    let pascal = ""
+    let camel = ""
+    let starts_word = true
+    for b in std.bytes.of_str(snake) {
+        if b == '_' { starts_word = true } else {
+            let upper = std.text.ascii_upper(b)
+            camel.push_byte((if starts_word && !camel.is_empty() { upper } else { b }) & 127)
+            pascal.push_byte((if starts_word { upper } else { b }) & 127)
+            starts_word = false
+        }
+    }
+    [
+        name.clone(), snake.clone(), move camel, snake.replace("_", "-"), move pascal, std.text.ascii_upper_str(snake),
+        std.text.ascii_lower_str(name), std.text.ascii_upper_str(name),
+    ]
+}
+
+/// The JSON key of field `name` of `T`, or `None` when the type renames it by hand.
+priv fn key_for<T: std.Json>(name: str) -> Option<str> {
+    for key in spellings(name) { if knows<T>(key) { return .Some(key.clone()) } }
+    .None
+}
+
+/// Whether `T` is written as an object with its fields as keys. Not every struct is: a date may
+/// be a string.
+priv fn is_record<T: std.Json>() -> bool {
+    match stop_of<T>(std.bytes.of_str("{}")) { .Some((_, message)) => message == "is required", .None => true }
+}
+
+/// The JSON `object`, a `T`, has for field `key`, also under another name the type accepts.
+priv fn value_of<T: std.Json>(object: std.json.Cursor, key: str) -> Option<Vec<u8>> {
+    let rest = object
+    let tried: u64 = 0
+    try {
+        while rest.next_field()? is .Some(f) {
+            if tried >= MAX_INVALID { break }
+            tried += 1
+            let name = std.json.decode<str>("\"${std.bytes.to_str(f.key_raw) ?? ""}\"")?
+            if canonical<T>(name) is .Some(found) && found == key { return .Some(std.slice.to_vec(f.value.raw()?)) }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Where the decoder stops in `raw`, a `T`: the key, and what is wrong there.
+priv fn stop_of<T: std.Json>(raw: [u8]) -> Option<(Option<str>, str)> {
+    try { let _ = std.json.decode_bytes<T>(raw)?; .None } catch {
+        std.json.Bad { field, expected, found, .. } => .Some((
+            field.clone(),
+            if found is .Missing { "is required" } else if expected == "a unique field" { "is given more than once" } else { "is not valid" },
+        )),
+    }
+}
+
+/// The value of `key` in `object`.
+pub fn spatter.internal.child(object: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> from { object } {
+    let .Some(c) = object else { return .None }
+    if key.is_empty() { return .None }
+    let .Some(value) = c.get_field(key) catch { std.json.Bad { .. } => return .None } else { return .None }
+    .Some(value)
+}
+
+/// The JSON key of field `name` of `T`, or `""` when it isn't known.
+pub fn spatter.internal.key<T: std.Json>(name: str) -> str { key_for<T>(name) ?? "" }
+
+/// The rule of a field that has none.
+pub fn spatter.internal.anything<B>(value: B) -> bool { true }
+
+/// Values common rules accept, to try as samples.
+priv const SAMPLES: [str; 21] = [
+    "0", "1", "0.5", "10", "100", "true", "[]", "{}", "\"\"", "\"a\"", "\"1\"", "\"A\"", "\"/\"", "\"@a\"", "\"#a\"", "\"a@b.co\"",
+    "\"https://a.co\"", "\"2024-01-01\"", "\"+15555550100\"", "\"Aa1!Aa1!Aa1!\"", "\"00000000-0000-0000-0000-000000000000\"",
+]
+
+/// Some JSON that is a `B` that `holds`, or `""`.
+priv fn sample_of<B: std.Json>(holds: fn(B) -> bool) -> str {
+    for json in SAMPLES {
+        if satisfies<B>(std.bytes.of_str(json), holds) { return json.clone() }
+    }
+    for n in 2..65u64 { for digits in [false, true] { if accepts_length<B>(n, digits, holds) { return quoted(n, digits) } } }
+    ""
+}
+
+/// Checks one field of a `T`. `B` is its type without `Option` and without its rule, and `holds`
+/// that rule. `inner` has what is invalid further down, for objects and lists.
+pub fn spatter.internal.field<T: std.Json, B: std.Json>(
+    object: Option<std.json.Cursor>, at: str, name: str, expected: spatter.internal.Expected, holds: fn(B) -> bool, inner: Vec<Invalid>,
+) -> spatter.internal.Checked {
+    let invalid: Vec<Invalid> = []
+    if object is .None { return spatter.internal.Checked { key: "", required: false, sample: "", message: "", invalid } }
+    let key = key_for<T>(name) ?? ""
+    let sample = ""
+    if spatter.internal.child(object, key) is .Some(value) {
+        if raw_of(value) is .Some(raw) && !(expected.optional && is_null(value)) && !satisfies<B>(raw, holds) {
+            if inner.is_empty() || expected.message != "" {
+                invalid.push(Invalid { path: join_path(at, key), message: describe<B>(value, raw, expected, holds) })
+            } else {
+                add_all(mut invalid, inner)
+            }
+        } else if raw_of(value) is .Some(raw) && raw.len() <= MAX_SAMPLE { sample = std.bytes.to_str(raw) ?? "" }
+    }
+    if sample == "" { sample = sample_of<B>(holds) }
+    spatter.internal.Checked { key, required: expected.required, sample, message: expected.message.clone(), invalid }
+}
+
+priv fn worded(f: spatter.internal.Checked, reason: str) -> str { if f.message == "" { reason.clone() } else { f.message.clone() } }
+
+/// Everything wrong with `object` as a `T`, in the order of its fields.
+pub fn spatter.internal.object<T: std.Json>(
+    object: Option<std.json.Cursor>, at: str, fields: Vec<spatter.internal.Checked>,
+) -> Vec<Invalid> {
+    let .Some(c) = object else { return [] }
+    if raw_of(c) is .Some(raw) { if accepts<T>(raw) { return [] } }
+    if !is_record<T>() { return [] }
+    if !is_object(c) { return [Invalid { path: at.clone(), message: "must be an object" }] }
+
+    let out: Vec<Invalid> = []
+    // The decoder reports the first required field missing after `so_far`, valid values for all
+    // fields before this one. That tells what is required where a type makes fields optional in
+    // ways a derive can't see, and the keys of fields renamed by hand. Without a valid value for
+    // one of those fields, their declarations have to do.
+    let so_far = "{"
+    let known = true
+    for f in fields {
+        let next: Option<str> = if !f.required || !known { .None } else {
+            match stop_of<T>(std.bytes.of_str("$so_far}")) { .Some((at_key, "is required")) => at_key.clone(), _ => .None }
+        }
+        let key = if f.key != "" { f.key.clone() } else { next.clone() ?? "" }
+        if fields.any({ o => o.key == key }) && f.key == "" { key = "" }
+
+        if key != "" && !has_literal_key(c, key) || key != "" && f.key == "" {
+            match value_of<T>(c, key) {
+                .None => if f.required && (!known || (next ?? "") == key) {
+                    out.push(Invalid { path: join_path(at, key), message: worded(f, "is required") })
+                },
+                .Some(raw) => {
+                    let with_value = "$so_far${if so_far.len() > 1 { "," } else { "" }}${std.json.encode(key)}:${std.bytes.to_str(raw) ?? "0"}}"
+                    if stop_of<T>(std.bytes.of_str(with_value)) is .Some((.Some(at_key), reason)) && at_key == key && reason != "is required" {
+                        out.push(Invalid { path: join_path(at, key), message: worded(f, reason) })
+                    }
+                },
+            }
+        }
+        if key == "" || f.sample == "" { if f.required { known = false } } else {
+            if so_far.len() > 1 { so_far.push(",") }
+            so_far.push("${std.json.encode(key)}:${f.sample}")
+        }
+        for i in f.invalid { out.push(i.clone()) }
+    }
+    // What stopped the decoder is always reported, also where the walk can't see it: a key given
+    // twice, one the type refuses to skip, or a field renamed by hand.
+    let .Some(raw) = raw_of(c) else { return out }
+    if stop_of<T>(raw) is .Some((stopped_at, reason)) {
+        let path = at.clone()
+        let message = reason
+        if stopped_at is .Some(key) {
+            if knows<T>(key) { path = join_path(at, key) } else if has_literal_key(c, key) {
+                path = join_path(at, key)
+                message = "is not a known field"
+            }
+        }
+        let covered = !out.is_empty() && (path == at || out.any({ i => i.path == path || i.path.starts_with("$path.") || i.path.starts_with("$path[") }))
+        if !covered { out.push(Invalid { path, message }) }
+    }
+    out
+}
+
+priv fn has_literal_key(object: std.json.Cursor, key: str) -> bool {
+    try { object.get_field(key)? is .Some(_) } catch { std.json.Bad { .. } => true }
+}
+
+priv fn raw_of(c: std.json.Cursor) -> Option<[u8]> from { c } { try { .Some(c.raw()?) } catch { std.json.Bad { .. } => .None } }
+
+/// The elements of `list` that aren't a valid `E`, at most one more than [[MAX_INVALID]].
+pub fn spatter.internal.elements<E: std.Json>(
+    list: Option<std.json.Cursor>, at: str, noun: str, choices: str,
+) -> Vec<spatter.internal.Element> {
+    let out: Vec<spatter.internal.Element> = []
+    let .Some(rest) = list else { return out }
+    let i: u64 = 0
+    try {
+        while rest.next_elem()? is .Some(item) {
+            if out.len() > MAX_INVALID { break }
+            let raw = item.raw()?
+            if !accepts<E>(raw) { out.push(spatter.internal.Element { at: "$at[$i]", raw: std.slice.to_vec(raw), message: mismatch<E>(raw, noun, "", choices) }) }
+            i += 1
+        }
+        out
+    } catch { std.json.Bad { .. } => out }
+}
+
+/// The JSON of an element.
+pub fn spatter.internal.element_value(e: spatter.internal.Element) -> Option<std.json.Cursor> from { e } {
+    .Some(std.json.Cursor.new(e.raw))
+}
+
+/// The path of an element.
+pub fn spatter.internal.element_path(e: spatter.internal.Element) -> str { e.at.clone() }
+
+/// Adds what is wrong with element `e` to `found`, up to one more than [[MAX_INVALID]] in all, which tells
+/// there were too many.
+pub fn spatter.internal.gather(mut found: Vec<Invalid>, e: spatter.internal.Element, inner: Vec<Invalid>) {
+    if inner.is_empty() { found.push(Invalid { path: e.at.clone(), message: e.message.clone() }) }
+    add_all(mut found, inner)
+}
+
+priv fn add_all(mut found: Vec<Invalid>, more: Vec<Invalid>) {
+    for i in more { if found.len() <= MAX_INVALID { found.push(i.clone()) } }
+}
+
+/// The path of `key` in an object at `at`.
+pub fn spatter.internal.path(at: str, key: str) -> str { join_path(at, key) }
+
+priv fn describe<B: std.Json>(value: std.json.Cursor, raw: [u8], expected: spatter.internal.Expected, holds: fn(B) -> bool) -> str {
+    if expected.message != "" { return expected.message.clone() }
+    if !accepts<B>(raw) { return mismatch<B>(raw, expected.noun, expected.rule, expected.choices) }
+    if expected.rule != "" { return "must ${expected.rule}" }
+    let text = value.as_str() catch { std.json.Bad { .. } => return "is not valid" }
+    length_message<B>(text, holds) ?? "is not valid"
+}
+
+/// What to say about `raw`, which isn't a `B`. `noun` is wrong for a struct that is written as text,
+/// and no help for an object or list that is one already.
+priv fn mismatch<B: std.Json>(raw: [u8], noun: str, rule: str, choices: str) -> str {
+    if choices != "" { return choices_message<B>(choices) }
+    let first = if raw.len() == 0 { ' ' } else { raw[0] }
+    if noun == "" || (noun == "an object" && (first == '{' || !is_record<B>())) || (noun == "a list" && first == '[') { return "is not valid" }
+    let range = if rule.starts_with("be ") { rule[2..rule.len()] } else { "" }
+    "must be $noun$range"
+}
+
+/// The names an enum of plain names takes, spelled the way `E` reads them.
+priv fn choices_message<E: std.Json>(names: str) -> str {
+    let out = "must be one of"
+    for name in names.split(",") {
+        let .Some(found) = spellings(name).find({ n => accepts<E>(std.bytes.of_str(std.json.encode(n))) }) else { return "is not valid" }
+        out.push(if out == "must be one of" { " " } else { ", " })
+        out.push(found)
+    }
+    out
+}
+
+/// Whether a rule accepts `n` times the letter `a`, or the digit `1` for a rule that wants digits.
+priv fn accepts_length<B: std.Json>(n: u64, digits: bool, holds: fn(B) -> bool) -> bool {
+    satisfies<B>(std.bytes.of_str(quoted(n, digits)), holds)
+}
+
+priv fn quoted(n: u64, digits: bool) -> str {
+    let text = std.text.with_capacity(n + 2)
+    text.push("\"")
+    for _ in 0..n { text.push(if digits { "1" } else { "a" }) }
+    text.push("\"")
+    text
+}
+
+/// What a rule on text says about length, when length is why it refuses `text`.
+///
+/// A rule that calls `self.len()` has no text a derive could read. The rule itself still answers
+/// for any text, so this finds the lengths it accepts. A length it accepts is never blamed.
+priv fn length_message<B: std.Json>(text: str, holds: fn(B) -> bool) -> Option<str> {
+    let start: Option<(u64, bool)> = .None
+    for digits in [false, true] {
+        for n in 0..65u64 { if start is .None && accepts_length<B>(n, digits, holds) { start = .Some((n, digits)) } }
+        let n: u64 = 128
+        while start is .None && n <= MAX_PROBE {
+            if accepts_length<B>(n, digits, holds) { start = .Some((n, digits)) }
+            n *= 2
+        }
+    }
+    let .Some((found, digits)) = start else { return .None }
+    let low = if found <= 64 { found } else { last_refused<B>(found / 2, found, digits, holds) + 1 }
+    let high: Option<u64> = if accepts_length<B>(MAX_PROBE, digits, holds) { .None } else { .Some(first_refused<B>(found, MAX_PROBE, digits, holds) - 1) }
+
+    let n = text.len()
+    let too_long = match high { .Some(h) => n > h, .None => false }
+    if n >= low && !too_long { return .None }
+    // Rules count bytes. Say so only where that differs from what a person would count.
+    if too_long && high is .Some(h) { if text.char_count() <= h { return .Some("is too long: accents and emoji count as more than one character") } }
+    .Some(match high {
+        .None => if low == 1 { "must not be empty" } else { "must be at least $low characters" },
+        .Some(h) => if h == low { "must be exactly ${characters(low)}" }
+            else if low == 0 { "must be at most ${characters(h)}" }
+            else { "must be $low to $h characters" },
+    })
+}
+
+priv fn characters(n: u64) -> str { if n == 1 { "1 character" } else { "$n characters" } }
+
+/// The first refused length above `low`, which is accepted, up to `high`, which is refused.
+priv fn first_refused<B: std.Json>(low: u64, high: u64, digits: bool, holds: fn(B) -> bool) -> u64 {
+    let lo = low
+    let hi = high
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if accepts_length<B>(mid, digits, holds) { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+/// The last refused length below `high`, which is accepted, down to `low`, which is refused.
+priv fn last_refused<B: std.Json>(low: u64, high: u64, digits: bool, holds: fn(B) -> bool) -> u64 {
+    let lo = low
+    let hi = high
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if accepts_length<B>(mid, digits, holds) { hi = mid } else { lo = mid }
+    }
+    lo
+}

@@ -21,7 +21,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 
 The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 
-- **`spatter.Api`** generates `Todos.App`, which answers requests, and `Todos.Client`, a typed client. Routes use Blood's own `@http.*` attributes.
+- **`spatter.Api`** generates `Todos.App`, which answers requests, and `Todos.Client`, a typed client. Routes use Blood's own `@http.*` attributes. `@http.api(prefix: "/api")` on the service goes in front of all of them.
 - **`spatter.Host`** is the machine the app runs on: files, network, clock and a log on stderr. Tests leave it out.
 - **`spatter.run()`** reads the settings and serves until Ctrl-C or a termination signal, then lets open requests finish.
 
@@ -45,6 +45,46 @@ provide { spatter.Host, Todos.Memory, Todos.App, spatter.Health, spatter.Request
 `std.Log.Null` is the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
 
 Requests that aren't valid HTTP, or whose body is too large, are refused before any layer sees them. They aren't logged and get a plain-text error.
+
+## Validation
+
+Put the rules in the types of the request body. A handler then never sees a value that breaks one.
+
+```blood
+pub type Title = str where self.len() > 0 && self.len() <= 80
+pub type Priority = u8 where 1 <= self && self <= 5
+
+@derive(std.Json)
+pub struct NewTodo {
+    @spatter.validation(message: "Give the todo a title of up to 80 characters") pub title: Title,
+    pub priority: Priority,
+}
+```
+
+A body that breaks a rule is answered with `422` and every invalid field at once:
+
+```json
+{
+  "title": "Unprocessable Content",
+  "status": 422,
+  "errors": {
+    "title": ["Give the todo a title of up to 80 characters"],
+    "priority": ["must be between 1 and 5"]
+  }
+}
+```
+
+- `@spatter.validation` is optional. Without it the message comes from the rule: ranges, lengths, enum names, types and missing fields all have one. A rule spatter can't put into words, such as `self.starts_with("@")`, gives `is not valid`, so write a message for those.
+- Fields go by their JSON names, and nested ones by their path: `address.city`, `stops[2].name`.
+- A field is required unless it is an `Option` or has a default (`pub pinned: bool = false`).
+- Answers never repeat the value that was sent. At most 100 fields are listed.
+- `self.len()` counts bytes, so `é` counts as 2. The message says so when that is why a text is too long.
+
+Limits:
+
+- Blood 0.0.22 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
+- Only JSON bodies are explained this way. For forms, and for path and query parameters, Blood stops at the first invalid one.
+- In a type that contains itself, the inner ones are reported as a whole.
 
 ## Your own middleware
 

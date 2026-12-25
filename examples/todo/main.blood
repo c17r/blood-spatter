@@ -70,5 +70,7 @@ test "an invalid todo is refused" {
     provide { Todos.Memory, Todos.App, spatter.Defaults } {
         let bad = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "", "priority": 9}"#)
         assert bad.status == 422
+        let body = std.bytes.to_str(bad.body.as_bytes()) ?? ""
+        assert body.contains(r#""errors":{"title":["must be 1 to 80 characters"],"priority":["must be between 1 and 5"]}"#)
     }
 }
