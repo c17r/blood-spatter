@@ -14,7 +14,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Err
         let settings = spatter.load<Settings>()?
         // The last layer listed sees a request first.
         provide {
-            spatter.Host, sql.sqlite.Open(settings.database, .{}),
+            spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
             Todos.Database, Todos.App, spatter.Defaults
         } {
             sql.migrate(migrations())?

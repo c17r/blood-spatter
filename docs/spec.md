@@ -266,7 +266,8 @@ Not planned: a Blazor-style UI.
 - **Rules can't be used everywhere yet.** Blood 0.0.22 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
 - **Docs can't describe fields.** Blood 0.0.22 doesn't pass on the comments of types and fields, only those of services and endpoints.
-- **Requests are handled one at a time.** A slow handler holds up everyone else.
+- **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
+- **Only `spatter.Api` endpoints run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
 - **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
 
 ## Decisions made

@@ -86,7 +86,9 @@ impl http.Status for NameTaken { fn status(e: Self) -> u16 { 409 } }
 
 ### There is no async
 
-Handlers are ordinary functions, without `async` or `.await`. Requests are handled **one at a time**. In Laravel Rust, a handler that waits for the database lets others go on. Here it holds everyone up, so keep handlers short.
+Handlers are ordinary functions, without `async` or `.await`. Several requests are handled at a time, each by a thread of its own, so a handler that waits for the database holds up its own caller only. A waiting handler does keep its thread, so there is a [number you can set](production.md#how-much-it-can-take) instead of thousands of tasks.
+
+As in Rust, what several threads use has to be safe to share. Keep values that change in a `std.sync.Shared`. A layer that doesn't is refused when you build.
 
 ### A panic is the end
 
@@ -114,7 +116,7 @@ In Laravel Rust, middleware runs in the order you add it. Here **the last layer 
 
 ```blood
 provide {
-    spatter.Host, sql.sqlite.Open(settings.database, .{}),
+    spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
     Todos.Database, Todos.App,
     spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
 } { .. }

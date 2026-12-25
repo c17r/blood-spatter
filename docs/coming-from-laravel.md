@@ -86,7 +86,7 @@ PHP starts afresh for every request. Here the app starts once and stays, as with
 
 That has two consequences:
 
-- Requests are handled **one at a time**, where PHP-FPM has a pool of workers. A handler that takes a second holds up everyone else for a second.
+- Several requests are handled at a time, as with the workers of PHP-FPM, but they **share the same layers**. Keep values that change in a `std.sync.Shared`. A layer that doesn't is refused when you build. How many requests at a time is [a setting](production.md#how-much-it-can-take).
 - A bug, such as an index out of range, **ends the whole app** instead of one request. Run it under something that restarts it, as [Running in production](production.md) explains.
 
 You deploy one compiled file and `app.toml`. There is no PHP, Composer or `vendor` folder on the server.
@@ -101,7 +101,7 @@ In Laravel, the first middleware you list sees the request first. Here **the las
 
 ```blood
 provide {
-    spatter.Host, sql.sqlite.Open(settings.database, .{}),
+    spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
     Todos.Database, Todos.App,
     spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
 } { .. }

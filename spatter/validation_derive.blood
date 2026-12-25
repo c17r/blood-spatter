@@ -177,7 +177,7 @@ priv fn bind(mut b: std.meta.Builder, name: str) -> std.meta.Pat { std.meta.push
 pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         refuse_options(s)?
-        explain_bodies(s, guard_routes(s, document(s, http.derive_api(s))?)?)?
+        explain_bodies(s, use_workers(s, guard_routes(s, document(s, http.derive_api(s))?)?)?)?
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }

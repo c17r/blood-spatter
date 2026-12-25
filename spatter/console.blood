@@ -3,10 +3,10 @@
 /// Covers [[spatter.Host]], [[Console]], [[ConsoleControl]].
 namespace spatter
 
-/// Everything an app needs from the machine it runs on: `std.sys.Host` and a log on stderr.
+/// Everything an app needs from the machine it runs on: `std.sys.Host`, threads, and a log on stderr.
 /// Tests leave it out, so they touch neither. The log needs one to wrap: `spatter.Defaults` brings
 /// it, and an app without those lists `spatter.Base`.
-pub bundle spatter.Host = { std.sys.Host, Console }
+pub bundle spatter.Host = { std.sys.Host, std.tasks.PoolTasks, Console }
 
 /// How [[Console]] writes. [[run]] sets this from [[Settings]] when the app starts.
 pub shareable service ConsoleControl default ConsoleControl.None {
@@ -20,7 +20,11 @@ pub layer ConsoleControl.None: ConsoleControl { fn configure(level: str, format:
 @derive(Copy, Eq)
 priv enum Format { Text, Pretty, Json }
 
-priv struct ConsoleState { priv seed: u64, priv min: std.log.Level, priv format: Format, priv open: Vec<std.log.SpanContext> }
+/// A span that task `job` has open.
+@derive(Copy)
+priv struct OpenSpan { priv job: u64, priv ctx: std.log.SpanContext }
+
+priv struct ConsoleState { priv seed: u64, priv min: std.log.Level, priv format: Format, priv open: Vec<OpenSpan> }
 
 priv fn level_named(name: str) -> std.log.Level {
     match name {
@@ -45,8 +49,11 @@ priv fn console_state() -> std.sync.Shared<std.sync.Mutex<ConsoleState>> needs {
     std.sync.Shared.new_mutex<ConsoleState>(ConsoleState { seed, min: .Info, format: format_named("auto"), open: [] })
 }
 
-priv fn innermost(open: Vec<std.log.SpanContext>) -> Option<std.log.SpanContext> {
-    if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+/// The span `job` opened last. Others may have opened some since, for requests of their own.
+priv fn innermost(open: Vec<OpenSpan>, job: u64) -> Option<std.log.SpanContext> {
+    let found: Option<std.log.SpanContext> = .None
+    for o in open { if o.job == job { found = .Some(o.ctx) } }
+    found
 }
 
 @overflow(wrap)
@@ -86,8 +93,9 @@ pub layer Console: std.Log, ConsoleControl needs { std.Log, std.sys.Stdio, std.s
     fn enabled(level: std.log.Level, target: str) -> bool { std.sync.Shared.with_mutex(state, { s => level >= s.min }) }
 
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let job = std.tasks.job_id()
         let (write, format, current) = std.sync.Shared.with_mutex(state, { s =>
-            let current: Option<std.log.SpanContext> = match ctx { .Some(c) => .Some(c), .None => innermost(s.open) }
+            let current: Option<std.log.SpanContext> = match ctx { .Some(c) => .Some(c), .None => innermost(s.open, job) }
             (level >= s.min, s.format, current)
         })
         std.Log.emit(level, target, current, msg, fields)
@@ -101,14 +109,15 @@ pub layer Console: std.Log, ConsoleControl needs { std.Log, std.sys.Stdio, std.s
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let start = std.sys.Clock.now()
+        let job = std.tasks.job_id()
         let ctx = std.sync.Shared.with_mutex(state, { mut s =>
-            let outer: Option<std.log.SpanContext> = match parent { .Some(p) => .Some(p), .None => innermost(s.open) }
+            let outer: Option<std.log.SpanContext> = match parent { .Some(p) => .Some(p), .None => innermost(s.open, job) }
             let trace_id = match outer {
                 .Some(o) => o.trace_id,
                 .None => std.log.TraceId.from_u64s(next_id(s.seed), next_id(s.seed)),
             }
             let made = std.log.SpanContext { trace_id, span_id: std.log.SpanId.from_u64(next_id(s.seed)), flags: 1 }
-            s.open.push(made)
+            s.open.push(OpenSpan { job, ctx: made })
             made
         })
         let parent_id: Option<std.log.SpanId> = match parent { .Some(p) => .Some(p.span_id), .None => .None }
@@ -117,6 +126,6 @@ pub layer Console: std.Log, ConsoleControl needs { std.Log, std.sys.Stdio, std.s
 
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
         let (ctx, _, _) = std.log.SpanOpen.into_parts(move open)
-        std.sync.Shared.with_mutex(state, { mut s => s.open.retain({ c => c.span_id != ctx.span_id }) })
+        std.sync.Shared.with_mutex(state, { mut s => s.open.retain({ o => o.ctx.span_id != ctx.span_id }) })
     }
 }

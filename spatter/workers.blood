@@ -1,0 +1,142 @@
+/// Handling several requests at a time.
+///
+/// One thread looks after every connection. It reads whole requests and hands each to the next free
+/// worker, so a slow handler keeps only its own caller waiting. `http` has the pieces for this, but
+/// its own `http.WorkerPool` runs `shareable` services only, and `http.App` isn't one. The workers
+/// here are tasks of [[run]]'s scope instead, where Blood checks the layers an app is made of.
+namespace spatter
+
+/// A request waiting for a worker, and where its answer goes.
+priv linear struct Work { priv job: http.OffloadJob<http.Outcome>, priv req: http.Request }
+
+/// Requests on their way to the workers, and answers on their way back.
+priv struct Handover {
+    priv requests: std.sync.Channel<Work>,
+    /// There once the connection loop runs.
+    priv answers: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>,
+}
+
+priv fn set_answers(mut a: Option<http.OffloadQueue<http.Outcome>>, mut next: Option<http.OffloadQueue<http.Outcome>>) {
+    std.mem.swap<Option<http.OffloadQueue<http.Outcome>>>(mut a, mut next)
+}
+
+/// Puts `next` in place of the queue for answers, and drops the one before.
+priv fn replace_answers(h: Handover, move next: Option<http.OffloadQueue<http.Outcome>>) {
+    let other = move next
+    h.answers.with { mut a => set_answers(mut a, mut other) }
+    match move other { .Some(queue) => queue.release(), .None => {} }
+}
+
+priv fn no_room() -> http.Overloaded { http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None } }
+
+priv fn new_job(a: Option<http.OffloadQueue<http.Outcome>>, conn: http.ConnId) -> Result<http.OffloadJob<http.Outcome>, http.Overloaded> {
+    match a {
+        .Some(queue) => try queue.try_submit(conn),
+        .None => .Err(no_room()),
+    }
+}
+
+/// Drops the requests nobody started on, and lets the workers finish.
+priv fn close_handover(h: Handover) {
+    h.requests.close()
+    loop {
+        match h.requests.try_recv() {
+            .Ok(work) => {
+                let Work { job, req: _ } = move work
+                job.cancel()
+            },
+            .Err(_) => break,
+        }
+    }
+    replace_answers(h, .None)
+}
+
+/// What one worker does until [[close_handover]].
+priv fn work(h: Handover) needs { http.App } {
+    loop {
+        let next = h.requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let Work { job, req } = move next
+        // Fails when the caller has gone, and then nobody wants the answer.
+        let _ = job.complete(.Reply(http.App.handle(mut req)))
+    }
+}
+
+/// How `http`'s connection loop reaches the workers.
+///
+/// A connection has one request open at a time, so with room for one per connection nobody is
+/// turned away for want of a worker.
+priv layer ToWorkers(h: Handover, room: u64): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { h.requests.is_closed() }
+    fn max_response_bytes() -> u64 { std.u64.MAX }
+    fn claim_reactor(_reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        replace_answers(h, .Some(http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: room }, move wake)))
+        true
+    }
+    fn release_reactor(_reactor_id: u64) { close_handover(h) }
+    fn try_submit(_reactor_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        match h.answers.with({ a => new_job(a, conn) }) {
+            .Err(full) => .Err((full, move req)),
+            .Ok(job) => match h.requests.try_send(Work { job, req }) {
+                .Ok(_) => .Ok(()),
+                .Err(refused) => {
+                    let work = match move refused { .Full { item } => item, .Closed { item } => item }
+                    let Work { job, req: back } = move work
+                    job.cancel()
+                    .Err((no_room(), move back))
+                },
+            },
+        }
+    }
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        h.answers.with { a => match a { .Some(queue) => queue.drain_into(mut out), .None => 0 } }
+    }
+    fn in_flight() -> u64 {
+        h.answers.with { a => match a { .Some(queue) => queue.in_flight(), .None => 0 } }
+    }
+}
+
+/// Runs the connection loop on this thread, until `signals` has one and open requests are done.
+priv fn connect(h: Handover, room: u64, move server: http.BoundServer, signals: std.sys.SignalWatcher) needs {
+    http.App, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.PipeLane.None, ToWorkers(h, room) } {
+        server.run_on_signals(signals)?
+    }
+}
+
+priv enum Ending { Stopped, Failed { error: std.sys.IoError }, Conflict { error: http.RouteConflict } }
+
+/// Serves the app on `server` with `workers` workers, until `signals` has one. `room` is the most
+/// connections it accepts.
+priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, room: u64, workers: u64) needs {
+    http.App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, http.RouteConflict } {
+    let h = Handover { requests: std.sync.Channel.new<Work>(0), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None) }
+    let ending = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers { tasks.push_linear(fork { work(h) }) }
+        // Kept until the workers are done, or the scope would wait for them forever.
+        let ending = try {
+            connect(h, room, move server, signals)?
+            Ending.Stopped
+        } catch {
+            std.sys.IoError { path, kind } => Ending.Failed { error: std.sys.IoError { path, kind } },
+            other => Ending.Conflict { error: other },
+        }
+        close_handover(h)
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+        ending
+    }
+    let Handover { requests, answers } = move h
+    requests.close_drain { move work =>
+        let Work { job, req: _ } = move work
+        job.cancel()
+    }
+    match std.sync.Mutex.into_inner(move answers) { .Some(queue) => queue.release(), .None => {} }
+    match move ending {
+        .Stopped => {},
+        .Failed { error } => fail error,
+        .Conflict { error } => fail error,
+    }
+}

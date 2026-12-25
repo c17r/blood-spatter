@@ -186,6 +186,7 @@ namespace spatter
         spatter.internal.key,
         spatter.internal.object,
         spatter.internal.path,
+        spatter.internal.register_endpoint,
         spatter.internal.refuse,
     ],
 )

@@ -68,7 +68,7 @@ pub layer Todos.Database: Todos needs { sql.Db, std.Log } { .. }
 
 ```blood
 provide {
-    spatter.Host, sql.sqlite.Open(settings.database, .{}),
+    spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
     Todos.Database, Todos.App, spatter.Defaults
 } { .. }
 ```

@@ -102,7 +102,11 @@ Only do this when every request comes through the proxy. Anyone who reaches the 
 
 ## How much it can take
 
-The app handles one request at a time. Most take a few milliseconds or less, but checking a password takes about 0.2 seconds on purpose, and everyone waits for it. Keep handlers short, and leave slow work such as sending e-mail to another program.
+The app handles several requests at a time: 4 for each processor, and at least 8. More than that wait their turn. Change the number with `SERVER__WORKERS`. More helps when handlers mostly wait for something else, such as another website.
+
+Checking a password takes about 0.2 seconds of a processor's time on purpose, so many people signing in at once still slow everyone down. Leave slow work such as sending e-mail to another program.
+
+SQLite lets many requests read at once and one write at a time. The others wait up to 5 seconds, and then get a `500`.
 
 With PostgreSQL you can run several copies of the app behind the proxy. With SQLite, run one. Rate limits count per copy.
 

@@ -239,6 +239,7 @@ Sources, where later ones win and every file is optional:
 | `server.port` | `8080` | `PORT` works too |
 | `server.address` | `127.0.0.1` | Use `0.0.0.0` in a container |
 | `server.max_body` | `1048576` | Bytes |
+| `server.workers` | 4 for each processor, at least 8 | How many requests are handled at a time |
 | `server.shutdown_ms` | `5000` | How long open requests may take to finish |
 | `auth.secret` | | Signs cookies and tokens. Needed for sign-in |
 | `auth.cookie_days` | `14` | How long a sign-in with a cookie lasts |
@@ -283,4 +284,13 @@ let shop = spatter.load<Shop>()?
 
 ## Running in production
 
-See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS, run the app under something that restarts it, and keep handlers short, because requests are handled one at a time.
+See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS, run the app under something that restarts it, and set `server.workers` if the default number of requests at a time doesn't suit it.
+
+### Several requests at a time
+
+Each request is handled by a task of its own, and two of them can run the same layer at once.
+
+- **Values that change** go in a `std.sync.Shared`, as in the todo example. Blood refuses to build an app with a layer that isn't safe to share.
+- **Two queries that belong together** go in a transaction, because another request can change things in between.
+- **`spatter.User` belongs to the request.** A task that a handler starts with `fork` has no caller, and what it logs has no request ID. Ask for the name first, and give it to the task.
+- **Routes made with `http.Api` or by hand** run on the thread that looks after connections. Give them `body_plan: .Worker`, or a slow one holds up everyone.

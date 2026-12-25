@@ -1,0 +1,107 @@
+/// Several requests at a time, over real connections.
+namespace spatter
+
+/// Where requests wait until enough of them are being handled.
+priv shareable service Meeting {
+    fn arrive() -> u64
+    fn arrived() -> u64
+}
+
+priv layer Meeting.Counted: Meeting {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn arrive() -> u64 { count.fetch_add(1, .AcqRel) + 1 }
+    fn arrived() -> u64 { count.load(.Acquire) }
+}
+
+@derive(spatter.Api)
+priv service Crowd {
+    /// Answers once `size` requests are being handled, or after `ms`, with who asked before and after.
+    @http.post(path: "/meet/{size}/{ms}/{name}")
+    fn meet(size: u64, ms: u64, name: str) -> str
+
+    @http.post(path: "/measure", max_body: 2000000)
+    @http.raw_body(data)
+    fn measure(data: Vec<u8>) -> u64
+}
+
+priv layer Crowd.Real: Crowd needs { Meeting, User, Auth.Cookies, std.tasks.Tasks } {
+    fn meet(size: u64, ms: u64, name: str) -> str {
+        let before = User.name()
+        spatter.Auth.sign_in(name, [])
+        let _ = Meeting.arrive()
+        for _ in 0..ms {
+            if Meeting.arrived() >= size { return "$before then ${User.name()}, together" }
+            std.tasks.sleep(std.time.millis(1)) ?? ()
+        }
+        "$before then ${User.name()}, alone"
+    }
+    fn measure(data: Vec<u8>) -> u64 { data.len() }
+}
+
+/// What the server on `port` answers to `request`, which has to ask for the connection to close.
+priv fn ask(port: u16, request: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, request)?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+        std.bytes.to_str(got.view_of())?
+    } catch { _ => "no answer" }
+}
+
+priv fn meet(port: u16, size: u64, ms: u64, name: str) -> str needs { std.sys.Net } {
+    let token = make_token(TEST_SECRET, name, [], 0, 3600)
+    ask(port, "POST /meet/$size/$ms/new-$name HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+/// Asks on behalf of three people at once, then for something large, and stops the server.
+priv fn visit(handle: http.ServerHandle, size: u64, ms: u64) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let port = handle.port()
+    let answers = std.tasks.par_map(["ada", "bob", "cy"], { name => meet(port, size, ms, name) })
+    let body = "x".repeat(1500000)
+    answers.push(ask(port, "POST /measure HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))
+    handle.shutdown()
+    answers
+}
+
+priv fn answers_with(workers: u64, size: u64, ms: u64) -> Vec<str> needs {
+    http.App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 1000 })?
+    defer handle.release()
+    scope {
+        let visitor = fork { visit(handle, size, ms) }
+        // A failure shows in the answers.
+        serve(move server, signals, 100, workers) catch { _ => {} }
+        std.tasks.Task.join_ok(move visitor)
+    }
+}
+
+test "requests are handled together, and each keeps its own caller" {
+    provide {
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks,
+        Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
+    } {
+        let answers = answers_with(3, 3, 5000)?
+        for i in 0..3 {
+            let name = ["ada", "bob", "cy"][i]
+            assert answers[i].contains("$name then new-$name, together")
+        }
+        // An endpoint's own `max_body` may be larger than the server's.
+        assert answers[3].ends_with("1500000")
+    }
+}
+
+test "with one worker, requests wait for each other" {
+    provide {
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks,
+        Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
+    } {
+        // The first to arrive would wait for a second one until it gives up.
+        let answers = answers_with(1, 2, 100)?
+        assert answers.filter({ a => a.contains("alone") }).len() == 1
+    }
+}

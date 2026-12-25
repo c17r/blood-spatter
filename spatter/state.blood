@@ -26,8 +26,11 @@ pub struct AppOptions {
     pub docs_version: str = "1.0.0",
 }
 
-/// Who sent the request being handled, and the settings. One request is handled at a time, and
-/// whoever sets the caller puts back the one before.
+/// Who sent the request being handled, and the settings.
+///
+/// Several requests are handled at a time, each by a task of its own, so the caller and the cookie
+/// belong to the task that asks. Whoever sets the caller puts back the one before. A task that a
+/// handler starts with `fork` has no caller: ask before starting it, and give it the answer.
 pub shareable service AppState default AppState.Memory {
     fn caller() -> Option<Caller>
     fn set_caller(caller: Option<Caller>) -> ()
@@ -45,20 +48,58 @@ pub shareable service AppState default AppState.Memory {
     fn set_openapi(text: str) -> ()
 }
 
-priv struct AppStateData { priv caller: Option<Caller>, priv cookie: str, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str }
+/// What belongs to the request that task `job` handles.
+priv struct TaskState { priv job: u64, priv caller: Option<Caller>, priv cookie: str }
+
+priv fn caller_of(tasks: Vec<TaskState>, job: u64) -> Option<Caller> {
+    for t in tasks { if t.job == job { return t.caller.clone() } }
+    .None
+}
+
+priv fn cookie_for(tasks: Vec<TaskState>, job: u64) -> str {
+    for t in tasks { if t.job == job { return t.cookie.clone() } }
+    ""
+}
+
+/// Replaces what belongs to `job`. Nothing is kept for a task without a caller or a cookie.
+priv fn put_task(mut tasks: Vec<TaskState>, job: u64, caller: Option<Caller>, cookie: str) {
+    tasks.retain({ t => t.job != job })
+    if caller is .Some(_) || cookie != "" { tasks.push(TaskState { job, caller: caller.clone(), cookie: cookie.clone() }) }
+}
+
+priv struct AppStateData { priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str }
 
 pub layer AppState.Memory: AppState {
     let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
-        AppStateData { caller: .None, cookie: "", options: AppOptions {}, layers: [], openapi: "" }
+        AppStateData { tasks: [], options: AppOptions {}, layers: [], openapi: "" }
     )
 
-    fn caller() -> Option<Caller> { std.sync.Shared.with_mutex(state, { s => s.caller.clone() }) }
-    fn set_caller(caller: Option<Caller>) -> () { std.sync.Shared.with_mutex(state, { mut s => s.caller = caller.clone() }) }
-    fn set_cookie(value: str) -> () { std.sync.Shared.with_mutex(state, { mut s => s.cookie = value.clone() }) }
-    fn take_cookie() -> str {
+    fn caller() -> Option<Caller> {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { s => caller_of(s.tasks, job) })
+    }
+    fn set_caller(caller: Option<Caller>) -> () {
+        let job = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            let value = s.cookie.clone()
-            s.cookie = ""
+            let cookie = cookie_for(s.tasks, job)
+            put_task(mut s.tasks, job, caller, cookie)
+        })
+    }
+    fn set_cookie(value: str) -> () {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let caller = caller_of(s.tasks, job)
+            put_task(mut s.tasks, job, caller, value)
+        })
+    }
+    fn take_cookie() -> str {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let value = cookie_for(s.tasks, job)
+            if value != "" {
+                let caller = caller_of(s.tasks, job)
+                put_task(mut s.tasks, job, caller, "")
+            }
             value
         })
     }

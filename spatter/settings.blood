@@ -23,6 +23,9 @@ pub struct Settings {
     /// Largest request body accepted, in bytes.
     @config.Config(key: "server.max_body")
     pub max_body: u64 = 1048576,
+    /// How many requests are handled at a time. Without this, 4 for each processor, and at least 8.
+    @config.Config(key: "server.workers")
+    pub workers: Option<u64> = .None,
     /// How long open requests may take to finish after a stop signal, in milliseconds.
     @config.Config(key: "server.shutdown_ms")
     pub shutdown_ms: u64 = 5000,

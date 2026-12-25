@@ -1,0 +1,32 @@
+/// The part of `workers.blood` that concerns [[spatter.Api]]: its endpoints ask for a worker.
+namespace spatter
+
+/// Registers one endpoint, like `http.internal.register_leaf`, and has a worker handle it unless
+/// its `body_plan` says that it reads the body in a way of its own. How large a body may be stays
+/// as it was.
+pub fn spatter.internal.register_endpoint(
+    mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32,
+    route_kind: http.RouteKind, encoding: http.ParamEncoding, max_body: Option<u64>, body_plan: http.BodyPlan,
+) -> u32 fails { http.RouteConflict } {
+    let whole = body_plan is .Buffer { .. } || body_plan is .Discard
+    if !whole || id == http.NO_ROUTE {
+        return http.internal.register_leaf(mut b, method, pattern, id, route_kind, encoding, max_body, body_plan)?
+    }
+    let limit = body_plan.effective_max_body(max_body)
+    b.add(method, pattern, id, http.RoutePolicy { route_kind, max_body: limit, encoding, body_plan: .Worker { max_bytes: limit } })?
+    id + 1
+}
+
+/// Makes the API in `plan` register its endpoints with [[spatter.internal.register_endpoint]].
+priv fn use_workers(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let theirs = std.meta.declared_use(s, "http.internal.register_leaf")?
+    let ours = std.meta.declared_use(s, "spatter.internal.register_endpoint")?
+    let changed = exprs.clone()
+    for i in 0..exprs.len() {
+        let std.meta.ExprNode.Call { callee, type_args, has_member, member, args } = exprs[i] else { continue }
+        if callee.id != theirs.id { continue }
+        changed[i] = .Call { callee: ours, type_args: type_args.clone(), has_member, member: member.clone(), args: args.clone() }
+    }
+    .Items { types: types.clone(), pats: pats.clone(), exprs: changed, items: items.clone() }
+}

@@ -98,7 +98,9 @@ A bug, such as an index out of range, is not an error you can catch. It **ends t
 
 ### There is no async
 
-Handlers are ordinary functions, without `async`, `await` or `CancellationToken`. Requests are handled **one at a time**, so a handler that takes a second holds up everyone else for a second.
+Handlers are ordinary functions, without `async`, `await` or `CancellationToken`. A handler that waits, for the database say, holds up its own caller only. Several requests are handled at a time, each by a thread of its own, up to a [number you can set](production.md#how-much-it-can-take).
+
+Two requests can therefore run the same layer at once, as with a singleton in ASP.NET. Keep values that change in a `std.sync.Shared`. A layer that doesn't is refused when you build.
 
 ### There is no Entity Framework
 
