@@ -22,7 +22,7 @@ priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
 /// Bad settings and a port already in use are explained on stderr before it fails.
 pub fn run() needs {
     http.App, AppState, ConsoleControl, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+    std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict } {
     let all = try { snapshot()? } catch { e => fail refuse("$e") }
     let settings = try { all.decode<Settings>()? } catch { e => fail refuse("$e") }
@@ -37,10 +37,17 @@ pub fn run() needs {
     if settings.workers is .Some(0) { fail refuse("server.workers must be at least 1") }
     if settings.token_minutes > MAX_MINUTES { fail refuse("auth.token_minutes is more than ten years") }
     if settings.cookie_days > MAX_MINUTES / 1440 { fail refuse("auth.cookie_days is more than ten years") }
+    if settings.session_minutes == 0 || settings.session_minutes > MAX_MINUTES { fail refuse("session.idle_minutes must be from 1 to $MAX_MINUTES") }
+    if settings.sign_in_page != "" && !is_local(settings.sign_in_page) { fail refuse("auth.sign_in_page must be an address of the app itself, such as /sign-in") }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail refuse("the system gave no random bytes") }
     let options = AppOptions {
-        secret: settings.auth_secret.expose().to_owned(),
+        secret: settings.app_secret.expose().to_owned(),
         token_seconds: settings.token_minutes * 60,
         cookie_seconds: settings.cookie_days * 86400,
+        seed: std.enc.hex_str(seed),
+        sign_in_page: settings.sign_in_page.clone(),
+        csrf_tokens: settings.csrf_tokens,
+        session_seconds: settings.session_minutes * 60,
         secure_cookies: !is_development(),
         limit_per_minute: settings.limit_per_minute,
         address_header: settings.address_header.clone(),
@@ -56,7 +63,8 @@ pub fn run() needs {
     let probe = http.RouterBuilder.new()
     http.App.routes(mut probe)?
     let _ = probe.compile()?
-    let problem = if AppState.noted("token") || AppState.noted("cookie") { sign_in_problem(options) } else { "" }
+    let problem = if AppState.noted("token") || AppState.noted("cookie") { sign_in_problem(options) }
+        else if settings.csrf_tokens { secret_problem(options, "the tokens in forms") } else { "" }
     if problem == "" { problem = cors_problem(options) }
     if problem != "" { fail refuse(problem) }
     AppState.configure(options)

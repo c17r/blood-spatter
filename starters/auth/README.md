@@ -21,10 +21,10 @@ Then open http://127.0.0.1:8080/docs to see the API and try it.
 | `app.toml` | Settings |
 | `.env` | The secret that signs cookies. Git ignores it |
 
-The app doesn't start without `AUTH__SECRET`. If you don't have a `.env`, for example after cloning, make one:
+The app doesn't start without `APP__SECRET`. If you don't have a `.env`, for example after cloning, make one:
 
 ```sh
-echo "AUTH__SECRET=$(openssl rand -hex 32)" > .env
+echo "APP__SECRET=$(openssl rand -hex 32)" > .env
 ```
 
 > [!WARNING]
@@ -39,4 +39,4 @@ docker run -p 8080:8080 -v starter_auth_data:/data --env-file .env starter_auth
 
 Outside development, browsers only get the sign-in cookie over HTTPS, so put a proxy in front.
 
-The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md), [pages](https://github.com/c17r/blood-spatter/blob/dev/docs/pages.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.
+The guides on [databases](https://github.com/c17r/blood-spatter/blob/dev/docs/database.md), [pages](https://github.com/c17r/blood-spatter/blob/dev/docs/pages.md), [forms](https://github.com/c17r/blood-spatter/blob/dev/docs/forms.md) and [running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md) say what to do next.

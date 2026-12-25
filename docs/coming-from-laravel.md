@@ -2,7 +2,7 @@
 
 This guide says what you know from Laravel is called here, and where spatter differs. Coming from Laravel Rust? There is [a guide for that](coming-from-laravel-rust.md) too.
 
-Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), with nothing like mail, cache or sessions. Forms and sessions are planned for version 2.
+Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), with nothing like mail or cache.
 
 | Laravel | Spatter |
 |---|---|
@@ -25,10 +25,15 @@ Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), w
 | `config/cors.php` | `cors.origins` in the settings |
 | `config/*.php` and `.env` | `app.toml` and `.env` |
 | `APP_ENV` | `SPATTER_ENV` |
-| `APP_KEY` | `AUTH__SECRET` |
+| `APP_KEY` | `APP__SECRET` |
 | Migrations | `sql.Migration`, run when the app starts |
 | Eloquent | SQL, with rows as structs |
 | Blade views and layouts | functions that return HTML, or files in `templates/`: see [Pages](pages.md) |
+| `$errors`, `old('title')`, `@error` | `form.field("title")`, or `form.error(..)` and `form.text(..)`: see [Forms and sessions](forms.md) |
+| `@csrf` | built in. Tokens are optional: `csrf.tokens` |
+| `session(['cart' => $cart])` | `spatter.Session.set("cart", cart)` |
+| `->with('status', 'Saved!')` | `spatter.Message.set("Saved!")` |
+| `redirect()->intended('/')` | `spatter.redirect_back("/")` |
 | `public/`, `Vite::asset(..)` | `public/`, `spatter.asset(..)`, without bundling |
 | `errors/404.blade.php` | a layer for `spatter.ErrorPage` |
 | A job class and `SendWelcome::dispatch($name)` | a function of a service with `@derive(spatter.Jobs)`, and `Emails.Queue.welcome(name)` |
@@ -145,4 +150,4 @@ impl http.Status for NameTaken { fn status(e: Self) -> u16 { 409 } }
 
 `spatter new my-shop --auth` puts code for registering and signing in into your app, like a very small starter kit. It has no password reset or e-mail verification.
 
-Sign-ins aren't stored anywhere, unlike sessions and Sanctum tokens. So you can't end a single one early, only all of them, by changing `AUTH__SECRET`.
+Sign-ins aren't stored anywhere, unlike Laravel's sessions and Sanctum tokens. To end someone's sign-ins early, like `logoutOtherDevices`, add [`spatter.sql.SignIns`](forms.md#end-sign-ins-early).

@@ -38,7 +38,7 @@ test "only an app with accounts has a secret, and git and Docker leave it out" {
         write_app("three", true)?
         assert !std.sys.Fs.exists("one/.env")?
         let secret = std.sys.Fs.read_text("two/.env")?
-        assert secret.len() == "AUTH__SECRET=\n".len() + 64
+        assert secret.len() == "APP__SECRET=\n".len() + 64
         assert secret != std.sys.Fs.read_text("three/.env")?
         assert std.sys.Fs.read_text("two/.gitignore")?.contains("\n.env\n")
         assert std.sys.Fs.read_text("two/.dockerignore")?.contains("\n.env\n")

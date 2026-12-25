@@ -1,0 +1,100 @@
+/// Tests for `sessions.blood`.
+namespace spatter.sql
+
+test "sessions are kept in the database until nobody uses them" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SessionStore } {
+        let tea = spatter.Session.Entry { key: "item", json: "\"tea\"" }
+        let two = spatter.Session.Entry { key: "count", json: "2" }
+        spatter.Session.Store.put("a", tea, 60)?
+        spatter.Session.Store.put("a", two, 60)?
+        spatter.Session.Store.put("b", two, 60)?
+        assert spatter.Session.Store.load("a", 60)? == [two.clone(), tea.clone()]
+        let three = spatter.Session.Entry { key: "count", json: "3" }
+        spatter.Session.Store.put("a", three, 60)?
+        spatter.Session.Store.remove("a", "item")?
+        assert spatter.Session.Store.load("a", 60)? == [three.clone()]
+
+        // Written again only once less than the full time is left.
+        let before = sql"SELECT until FROM spatter_sessions WHERE id = 'a'".scalar<i64>()?
+        let _ = spatter.Session.Store.load("a", 60)?
+        assert sql"SELECT until FROM spatter_sessions WHERE id = 'a'".scalar<i64>()? == before
+        let _ = spatter.Session.Store.load("a", 600)?
+        assert sql"SELECT until FROM spatter_sessions WHERE id = 'a'".scalar<i64>()? > before + 500000
+
+        let _ = sql"UPDATE spatter_sessions SET until = 1 WHERE id = 'a'".exec()?
+        assert spatter.Session.Store.load("a", 60)?.is_empty() && spatter.Session.Store.load("b", 60)?.len() == 1
+        spatter.Session.Store.put("c", two, 60)?
+        assert sql"SELECT COUNT(*) FROM spatter_sessions WHERE id = 'a'".scalar<i64>()? == 0
+        spatter.Session.Store.clear("b")?
+        assert spatter.Session.Store.load("b", 60)?.is_empty()
+    }
+}
+
+@derive(spatter.Pages)
+priv service Desk {
+    @http.get(path: "/")
+    @spatter.auth
+    fn home() -> html.Html fails { spatter.Session.Error }
+
+    @http.post(path: "/enter")
+    fn enter() -> http.Response fails { spatter.Session.Error }
+
+    @http.post(path: "/leave")
+    fn leave() -> http.Response
+}
+
+priv layer Desk.Real: Desk needs { spatter.Auth.Cookies, spatter.Session, spatter.User } {
+    fn home() -> html.Html fails { spatter.Session.Error } { html"${spatter.User.name()} ${spatter.Session.get<u64>("desk")? ?? 0}" }
+    fn enter() -> http.Response fails { spatter.Session.Error } {
+        spatter.Auth.sign_in("ada", [])
+        spatter.Session.set("desk", 7u64)?
+        spatter.redirect("/")
+    }
+    fn leave() -> http.Response { spatter.Auth.sign_out(); spatter.redirect("/") }
+}
+
+/// The cookies `res` sets, as a header.
+priv fn cookies_from(res: http.Response) -> str {
+    let pairs: Vec<str> = []
+    for line in res.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { pairs.push(line[12..line.len()].clone().split(";")[0].clone()) } }
+    "Cookie: ${std.text.join(pairs, "; ")}\r\n"
+}
+
+priv fn home_as(cookies: str) -> u16 needs { http.App } { http.call(.Get, "/", cookies, "").status }
+
+test "sign-ins are listed, and ended everywhere" {
+    provide {
+        std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Sessions, spatter.sql.SignIns, Desk.Real, Desk.Http.App,
+        spatter.Auth.Cookie, spatter.Defaults
+    } {
+        spatter.AppState.configure(spatter.AppOptions { secret: "0123456789abcdef0123456789abcdef" })
+        let laptop = cookies_from(http.call(.Post, "/enter", "User-Agent: Laptop\r\n", ""))
+        let phone = cookies_from(http.call(.Post, "/enter", "User-Agent: Phone\r\n", ""))
+        assert home_as(laptop) == 200 && home_as(phone) == 200 && home_as("") == 401
+        let all = spatter.Auth.sign_ins("ada")?
+        assert all.len() == 2 && all.any({ s => s.browser == "Laptop" }) && all[0].since.starts_with("20") && all[0].until > all[0].since
+        assert spatter.Auth.sign_ins("bob")?.is_empty()
+
+        // Signing out ends that one, also for whoever copied its cookie.
+        assert http.call(.Post, "/leave", phone, "").status == 303
+        assert home_as(phone) == 401 && home_as(laptop) == 200
+
+        // Signing in again in the same browser replaces the sign-in.
+        let again = cookies_from(http.call(.Post, "/enter", laptop, ""))
+        assert home_as(laptop) == 401 && home_as(again) == 200 && spatter.Auth.sign_ins("ada")?.len() == 1
+
+        assert spatter.Auth.sign_out_everywhere("ada")? == 1 && home_as(again) == 401
+        assert spatter.Auth.sign_ins("ada")?.is_empty()
+
+        let late = cookies_from(http.call(.Post, "/enter", "", ""))
+        let _ = sql"DROP TABLE spatter_sign_ins".exec()?
+        assert home_as(late) == 503 && home_as("") == 401
+    }
+}
+
+test "without a list, sign-ins can't be ended" {
+    provide { spatter.Base } {
+        let ended = try { let _ = spatter.Auth.sign_out_everywhere("ada")?; true } catch { spatter.Auth.Error { message } => !message.contains("spatter.sql.SignIns") }
+        assert !ended
+    }
+}

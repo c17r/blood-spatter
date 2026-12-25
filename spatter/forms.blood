@@ -1,0 +1,382 @@
+/// Forms: what a page shows, what comes back, and what was wrong with it.
+///
+/// A form has the same types and rules as a JSON body. What was typed becomes JSON, which the type's
+/// own `std.Json` decoder reads, so both say the same about a value.
+///
+/// Covers [[spatter.Form]], [[FormFields]], [[FormField]], [[spatter.page]], [[spatter.redirect]].
+namespace spatter
+
+/// Lets a struct be used in a [[spatter.Form]]: `@derive(std.Json, spatter.FormFields)`.
+///
+/// Its fields hold text, a number, `true` or `false`, an enum of plain names, or a list of those.
+@deriver(
+    spatter.derive_form_fields,
+    attr_owner: spatter.validation,
+    uses: [
+        std.Option,
+        std.Vec,
+        std.json.Cursor,
+        spatter.FormField,
+        spatter.FormKind,
+        spatter.Invalid,
+        spatter.internal.Element,
+        spatter.internal.Expected,
+        spatter.internal.anything,
+        spatter.internal.child,
+        spatter.internal.cursor,
+        spatter.internal.decode,
+        spatter.internal.element_path,
+        spatter.internal.element_value,
+        spatter.internal.elements,
+        spatter.internal.field,
+        spatter.internal.form_field,
+        spatter.internal.gather,
+        spatter.internal.key,
+        spatter.internal.object,
+        spatter.internal.path,
+        spatter.internal.refuse,
+    ],
+)
+pub trait FormFields {
+    /// The fields in order. With `which`, only that one is complete, and it also says how long its
+    /// text may be and what there is to choose from. Finding that out takes a moment.
+    fn form_fields(which: str) -> Vec<FormField>
+    /// Everything invalid in `top`, the form as JSON.
+    fn form_problems(top: Option<std.json.Cursor>) -> Vec<Invalid>
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormKind { Text, Whole, Number, YesNo, Choice }
+
+/// What a form knows about one of its fields.
+@derive(Eq, Show)
+pub struct FormField {
+    pub name: str,
+    /// Its JSON key, or `""` when the type gives it one of its own that isn't known.
+    pub key: str,
+    pub kind: FormKind,
+    /// Whether it holds a list.
+    pub many: bool,
+    pub optional: bool,
+    /// Whether it may be left out, because it has a default.
+    pub has_default: bool,
+    /// The default, when it is a plain value.
+    pub initial: str,
+    /// Whether an empty text is a valid value.
+    pub blank: bool,
+    /// Smallest and largest number, or `""`.
+    pub low: str,
+    pub high: str,
+    pub shortest: u64,
+    pub longest: Option<u64>,
+    pub choices: Vec<str>,
+}
+
+/// A form on a page: empty, filled in, or sent back with errors.
+///
+///     @http.post(path: "/new")
+///     @http.form(form)
+///     fn add(form: spatter.Form<NewTodo>) -> http.Response
+///
+/// `value` is there when everything in a form that was sent is valid.
+pub struct spatter.Form<T> {
+    pub value: Option<T>,
+    /// Field names and what they hold, as text.
+    priv typed: Vec<(str, str)>,
+    /// Field names and messages. A message about the form as a whole has no name.
+    priv errors: Vec<(str, str)>,
+}
+
+/// A form nobody has filled in yet. Fields with a default start with it.
+pub fn spatter.Form.empty<T: FormFields>() -> spatter.Form<T> {
+    spatter.Form<T> { value: .None, typed: [(f.name.clone(), f.initial.clone()) for f in FormFields.form_fields<T>("") if f.initial != ""], errors: [] }
+}
+
+/// A form that starts with the values of `from`, for editing.
+pub fn spatter.Form.of<T: std.Json + FormFields>(from: T) -> spatter.Form<T> {
+    let json = std.json.encode(from)
+    let top = std.json.Cursor.new(std.bytes.of_str(json))
+    let typed: Vec<(str, str)> = []
+    for f in FormFields.form_fields<T>("") {
+        let .Some(value) = spatter.internal.child(.Some(top), f.key) else { continue }
+        if !f.many {
+            if plain_text(value) is .Some(text) { typed.push((f.name.clone(), text)) }
+            continue
+        }
+        let rest = value
+        try {
+            while rest.next_elem()? is .Some(item) { if plain_text(item) is .Some(text) { typed.push((f.name.clone(), text)) } }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    spatter.Form<T> { value: .None, typed, errors: [] }
+}
+
+/// The text, number, `true` or `false` at `c`.
+priv fn plain_text(c: std.json.Cursor) -> Option<str> {
+    try {
+        match c.kind()? {
+            .Null => .None,
+            .Str => .Some(c.as_str()?),
+            _ => .Some(std.bytes.to_str(c.raw()?)?),
+        }
+    } catch { _ => .None }
+}
+
+/// The form with an error of your own at the field `name`, such as a name that is taken. With `""`
+/// the error is about the form as a whole. The new form has no `value`.
+pub fn spatter.Form.with_error<T>(form: spatter.Form<T>, name: str, message: str) -> spatter.Form<T> {
+    let errors = form.errors.clone()
+    errors.push((name.clone(), message.clone()))
+    spatter.Form<T> { value: .None, typed: form.typed.clone(), errors }
+}
+
+/// What the field `name` holds, for an input of your own. A checkbox holds `true` or `false`.
+/// Always empty for a password, which should not be sent back.
+pub fn spatter.Form.text<T>(form: spatter.Form<T>, name: str) -> str {
+    if is_secret(name) { return "" }
+    for (n, value) in form.typed { if n == name { return value.clone() } }
+    ""
+}
+
+/// Everything chosen in the field `name`, which holds a list.
+pub fn spatter.Form.texts<T>(form: spatter.Form<T>, name: str) -> Vec<str> {
+    if is_secret(name) { return [] }
+    [value.clone() for (n, value) in form.typed if n == name]
+}
+
+/// What is wrong with the field `name`, or `""`. With `""`, what is wrong with the form as a whole.
+pub fn spatter.Form.error<T>(form: spatter.Form<T>, name: str) -> str {
+    for (n, message) in form.errors { if n == name { return message.clone() } }
+    ""
+}
+
+/// Whether something is wrong.
+pub fn spatter.Form.has_errors<T>(form: spatter.Form<T>) -> bool { !form.errors.is_empty() }
+
+priv fn is_secret(name: str) -> bool { std.text.lower(name).contains("password") }
+
+/// How [[spatter.Form.field]] writes a field.
+pub struct FieldOptions {
+    /// Without one, the name of the field in words.
+    pub label: str = "",
+    /// The kind of input, such as `email`, `date`, `password` or `textarea`. Without one it follows
+    /// the type of the field.
+    pub input: str = "",
+    /// More attributes: `html.Attrs.new().set("placeholder", "..")`.
+    pub attrs: html.Attrs = html.Attrs.new(),
+}
+
+/// A label, the input, what was typed, and what is wrong with it. The browser checks what it can
+/// before sending.
+///
+/// `form.field("due", label: "Due date", input: "date")`: see [[FieldOptions]] for what there is. There is no styling, only the classes `field` and `error`.
+pub fn spatter.Form.field<T: FormFields>(
+    form: spatter.Form<T>, name: str, how: FieldOptions = FieldOptions {},
+) -> html.Html {
+    let fields = FormFields.form_fields<T>(name)
+    let .Some(f) = fields.find({ o => o.name == name }) else {
+        return mistake("this form has no field \"$name\". It has: ${std.text.join([o.name.clone() for o in fields], ", ")}")
+    }
+    if f.key == "" { return mistake("the field \"$name\" has another name in JSON, and a form can't tell which") }
+    if f.many && f.kind != .Choice { return mistake("the field \"$name\" holds a list, so write its inputs yourself") }
+
+    let id = "field-$name"
+    let error = spatter.Form.error(form, name)
+    let label = if how.label == "" { in_words(name) } else { how.label.clone() }
+    let input = how.input.clone()
+    let all = html.Attrs.new().set("id", id).set("name", name).merge(how.attrs)
+    if error != "" { all = all.set("aria-invalid", "true").set("aria-describedby", "$id-error") }
+    let below = if error == "" { html"" } else { html"<p class=\"error\" id=\"$id-error\">$error</p>" }
+
+    if f.kind == .YesNo && !f.optional {
+        let box = all.set("type", "checkbox").set("value", "true").flag("checked", spatter.Form.text(form, name) == "true")
+        return html"<div class=\"field\"><input $box> <label for=\"$id\">$label</label>$below</div>"
+    }
+    if !f.optional && !f.many && !f.blank && !(f.has_default && f.kind != .Text) { all = all.flag("required") }
+
+    let control = if f.kind == .Choice || f.kind == .YesNo { select(f, all, spatter.Form.texts(form, name)) } else {
+        if f.shortest > 1 { all = all.set("minlength", "${f.shortest}") }
+        if f.longest is .Some(n) { all = all.set("maxlength", "$n") }
+        // A password goes back in no case, whatever the field is called.
+        let value = if input == "password" { "" } else { spatter.Form.text(form, name) }
+        if input == "textarea" {
+            // Browsers drop one line break at the start.
+            html"<textarea $all>${if value.starts_with("\n") { "\n" } else { "" }}$value</textarea>"
+        } else {
+            let numeric = f.kind == .Whole || f.kind == .Number
+            let kind = if input != "" { input.clone() } else if numeric { "number" } else if is_secret(name) { "password" } else { "text" }
+            all = all.set("type", kind)
+            if numeric && kind == "number" || numeric && kind == "range" {
+                if f.low != "" { all = all.set("min", f.low) }
+                if f.high != "" { all = all.set("max", f.high) }
+                if f.kind == .Number { all = all.set("step", "any") }
+            }
+            if kind != "password" { all = all.set("value", value) }
+            html"<input $all>"
+        }
+    }
+    html"<div class=\"field\"><label for=\"$id\">$label</label> $control$below</div>"
+}
+
+/// A `<select>`.
+priv fn select(f: FormField, attrs: html.Attrs, chosen: Vec<str>) -> html.Html {
+    let choices: Vec<(str, str)> = if f.kind == .YesNo { [("true", "Yes"), ("false", "No")] } else { [(c.clone(), in_words(c)) for c in f.choices] }
+    let all = attrs.clone().flag("multiple", f.many)
+    let out = if f.many { "" } else { "<option value=\"\"></option>" }
+    for (value, label) in choices {
+        let one = html.Attrs.new().set("value", value).flag("selected", chosen.contains(value))
+        out.push(html.Html.as_str(html"<option $one>$label</option>"))
+    }
+    // Put together by hand, because `html".."` takes no HTML inside a `<select>`.
+    let empty = html.Html.into_str(html"<select $all></select>")
+    html.Html.raw_trusted("${empty[0..empty.len() - 9].clone()}$out</select>")
+}
+
+/// Shown on the page, because a wrong name can't stop the build.
+priv fn mistake(text: str) -> html.Html { html"<strong>spatter: $text</strong>" }
+
+/// `due_date` and `DueDate` as `Due date`.
+priv fn in_words(name: str) -> str {
+    let out = ""
+    for part in spellings(name)[1].split("_") {
+        if part == "" { continue }
+        if out != "" { out.push(" ") }
+        out.push(part)
+    }
+    if out == "" || out.byte(0) >= 128 { return if out == "" { name.clone() } else { out } }
+    let first = std.text.ascii_upper_str(out[0..1].clone())
+    let rest = out[1..out.len()].clone()
+    "$first$rest"
+}
+
+/// Describes a field for [[FormFields]]. `E` is its type, or that of its elements.
+pub fn spatter.internal.form_field<T: std.Json, E: std.Json>(
+    which: str, name: str, kind: FormKind, many: bool, optional: bool, has_default: bool, initial: str,
+    choices: str, low: str, high: str, holds: fn(E) -> bool,
+) -> FormField {
+    let asked = which == "" || which == name
+    let f = FormField {
+        name: name.clone(), key: if asked { key_for<T>(name) ?? "" } else { "" }, kind, many, optional, has_default, initial: initial.clone(),
+        blank: asked && kind == .Text && satisfies<E>(b"\"\"", holds), low: low.clone(), high: high.clone(), shortest: 0, longest: .None, choices: [],
+    }
+    if which != name { return f }
+    if kind == .Text && !many {
+        if accepted_lengths<E>(holds) is .Some((shortest, longest)) {
+            f.shortest = shortest
+            f.longest = longest
+        }
+    }
+    if kind == .Choice {
+        for c in choices.split(",") {
+            if spellings(c).find({ n => accepts<E>(std.bytes.of_str(std.json.encode(n))) }) is .Some(found) { f.choices.push(found) }
+        }
+    }
+    f
+}
+
+/// `text` as a JSON number, or as a JSON text when it isn't one.
+priv fn number_json(text: str) -> str {
+    let t = text.trim().clone()
+    if is_plain_number(t) { return t }
+    // JSON has no `007` and no `+7`.
+    let negative = t.starts_with("-")
+    let digits = if negative || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    while digits.len() > 1 && digits.starts_with("0") && !digits.starts_with("0.") { digits = digits[1..digits.len()].clone() }
+    let tidy = if negative { "-$digits" } else { digits }
+    if is_plain_number(tidy) { tidy } else { std.json.encode(t) }
+}
+
+priv fn is_plain_number(t: str) -> bool {
+    t != "" && (t.starts_with("-") || (t.byte(0) >= '0' && t.byte(0) <= '9')) && is_json(std.bytes.of_str(t))
+}
+
+priv fn value_json(kind: FormKind, text: str) -> str {
+    match kind {
+        .Whole | .Number => number_json(text),
+        .YesNo => match text { "true" | "false" => text.clone(), _ => std.json.encode(text) },
+        .Text | .Choice => std.json.encode(text),
+    }
+}
+
+/// `sent` as the JSON object of a type with `fields`. A field left empty is left out, unless an
+/// empty text is a valid value for it.
+priv fn form_json(fields: Vec<FormField>, sent: Vec<(str, str)>) -> str {
+    let out = "{"
+    for f in fields {
+        let values = [v.clone() for (n, v) in sent if n == f.name && (v.trim() != "" || (f.kind == .Text && f.blank && !f.optional))]
+        let json = if f.many {
+            let list = "["
+            for v in values { list.push("${if list == "[" { "" } else { "," }}${value_json(f.kind, v)}") }
+            "$list]"
+        } else if values.is_empty() { continue } else { value_json(f.kind, values[values.len() - 1]) }
+        out.push("${if out == "{" { "" } else { "," }}${std.json.encode(if f.key == "" { f.name } else { f.key })}:$json")
+    }
+    "$out}"
+}
+
+/// `message` as a sentence next to a field: `must be ..` is meant to follow the field's name.
+priv fn as_sentence(message: str) -> str {
+    if message.starts_with("is ") || message.starts_with("must ") { "This $message" } else { message.clone() }
+}
+
+/// What a browser sent, as text by field.
+priv fn sent_fields(fields: Vec<FormField>, body: str) -> Vec<(str, str)> {
+    let pairs = http.Form.parse(body)
+    let sent: Vec<(str, str)> = []
+    for f in fields {
+        let there = false
+        for (name, value) in pairs {
+            if name != f.name { continue }
+            there = true
+            // Browsers send line breaks as two characters, and count them as one.
+            let text = value.replace("\r\n", "\n")
+            sent.push((name.clone(), if f.kind != .YesNo { text } else {
+                match text { "on" | "1" | "yes" => "true", "off" | "0" | "no" => "false", _ => text }
+            }))
+        }
+        // A browser doesn't mention a checkbox that is off.
+        if f.kind == .YesNo && !f.many && !f.optional && !there { sent.push((f.name.clone(), "false")) }
+    }
+    sent
+}
+
+/// The form in `body`.
+priv fn read_fields<T: std.Json + FormFields>(body: str) -> spatter.Form<T> {
+    let fields = FormFields.form_fields<T>("")
+    let typed = sent_fields(fields, body)
+    let json = std.slice.to_vec(std.bytes.of_str(form_json(fields, typed)))
+    let value: Option<T> = try { .Some(std.json.decode_bytes<T>(json)?) } catch { std.json.Bad { .. } => .None }
+    let errors: Vec<(str, str)> = []
+    if value is .None {
+        for i in FormFields.form_problems<T>(.Some(std.json.Cursor.new(json))) {
+            let key = i.path.split("[")[0].split(".")[0]
+            let name = match fields.find({ f => f.key == key || f.name == key }) { .Some(f) => f.name.clone(), .None => "" }
+            errors.push((name, as_sentence(i.message)))
+        }
+        if errors.is_empty() { errors.push(("", "This is not valid")) }
+    }
+    spatter.Form<T> { value, typed, errors }
+}
+
+/// The form in the body of `req`. What is wrong with its fields is up to the page, so only a body
+/// that isn't a form at all is refused here.
+pub fn spatter.internal.read_form<T: std.Json + FormFields>(req: http.Request) -> spatter.Form<T> fails { http.Answered } {
+    let kind = std.text.lower(req.header("Content-Type") ?? "")
+    if kind != "" && !kind.starts_with("application/x-www-form-urlencoded") {
+        fail http.Answered { answer: http.problem(415, "This address takes a form") }
+    }
+    let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => fail http.Answered { answer: http.problem(400, "The form is not valid UTF-8") } }
+    read_fields<T>(body)
+}
+
+/// How [[spatter.page]] answers.
+pub struct PageOptions { pub status: u16 = 200 }
+
+/// Answers with a page: `spatter.page(Views.new_todo(form), status: 422)`.
+pub fn spatter.page(move page: html.Html, how: PageOptions = PageOptions {}) -> http.Response { http.Response.html(how.status, move page) }
+
+/// Sends the browser to another address, which it opens with `GET`. Do this after a form was saved,
+/// so that reloading the page doesn't send it again.
+///
+/// For an address that came with a request, see [[spatter.redirect_back]].
+pub fn spatter.redirect(to: str) -> http.Response { http.Response.status(303).with_header("Location", to) }

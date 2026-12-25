@@ -1,0 +1,92 @@
+/// Keeps other sites from sending forms to this one in the name of whoever is signed in here.
+///
+/// Browsers say where a request comes from. That is checked for everything in [[spatter.Pages]] that
+/// changes something. With `csrf.tokens = true`, a form has to hold a token from [[csrf_token]] as well.
+///
+/// Covers [[from_other_sites]], [[csrf_token]], [[Csrf]].
+namespace spatter
+
+/// Lets other sites send requests to a page, as payment providers do: neither where a request comes
+/// from nor its token is checked. Find out who sent it in another way, such as a signature.
+pub trait from_other_sites {}
+
+/// What the checks say about a request.
+@derive(Copy, Eq, Show)
+pub enum CsrfAnswer { Fine, OtherSite, NoToken, OldToken }
+
+/// Checks where forms come from. Part of [[spatter.Base]].
+pub service Csrf {
+    /// The token for forms on the page being made, or `""` when `csrf.tokens` is off.
+    fn token() -> str
+    fn check(req: http.Request, endpoint: str) -> CsrfAnswer
+}
+
+/// The name of the field and the header that hold a token.
+pub const CSRF_FIELD: str = "csrf_token"
+pub const CSRF_HEADER: str = "X-CSRF-Token"
+
+priv const CSRF_COOKIE: str = "spatter_csrf"
+
+/// The hidden field with the token, for inside a `<form>`. Writes nothing unless `csrf.tokens` is on.
+pub fn spatter.csrf_token() -> html.Html needs { Csrf } {
+    let token = Csrf.token()
+    if token == "" { html"" } else { html"<input type=\"hidden\" name=\"$CSRF_FIELD\" value=\"$token\">" }
+}
+
+/// Whether the browser says that `req` comes from this site, or can't say. Those that can't are from
+/// before 2020, or no browsers at all.
+priv fn from_this_site(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" || site == "none" }
+    let .Some(origin) = req.header("Origin") else { return true }
+    let parts = origin.split("://")
+    parts.len() == 2 && std.text.lower(parts[1]) == std.text.lower(req.header("Host") ?? "")
+}
+
+/// What a token says. It is only good for one browser and one person.
+priv fn token_claim(id: str) -> str needs { AppState } { "csrf $id ${match AppState.caller() { .Some(c) => c.name.clone(), .None => "" }}" }
+
+priv fn token_in(req: http.Request) -> str {
+    if req.header(CSRF_HEADER) is .Some(token) { return token }
+    if !std.text.lower(req.header("Content-Type") ?? "").starts_with("application/x-www-form-urlencoded") { return "" }
+    let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return "" }
+    http.Form.get_cloned(http.Form.parse(body), CSRF_FIELD) ?? ""
+}
+
+pub layer Csrf.Checked: Csrf needs { AppState, std.Log } {
+    fn token() -> str {
+        if !AppState.options().csrf_tokens { return "" }
+        AppState.keep(PERSONAL, "1")
+        let id = AppState.kept(CSRF_COOKIE) ?? AppState.cookie(CSRF_COOKIE) ?? ""
+        if id == "" {
+            id = AppState.unique()
+            AppState.set_cookie(cookie_line(CSRF_COOKIE, id, .None))
+            AppState.keep(CSRF_COOKIE, id)
+        }
+        http.Cookie.sign(std.bytes.of_str(signing_key()), token_claim(id))
+    }
+
+    fn check(req: http.Request, endpoint: str) -> CsrfAnswer {
+        if !from_this_site(req) {
+            std.Log.log(.Warn, "spatter", "refused a request from another site", [.Str("endpoint", endpoint)])
+            return .OtherSite
+        }
+        if !AppState.options().csrf_tokens { return .Fine }
+        let token = token_in(req)
+        if token == "" {
+            std.Log.log(.Warn, "spatter", "refused a request without a token: put spatter.csrf_token() in the form", [.Str("endpoint", endpoint)])
+            return .NoToken
+        }
+        let id = http.Cookie.get(req.header("Cookie") ?? "", CSRF_COOKIE) ?? ""
+        let claim = http.Cookie.verify(std.bytes.of_str(signing_key()), token) ?? ""
+        if id != "" && claim == token_claim(id) { .Fine } else { .OldToken }
+    }
+}
+
+/// The answer to a request that another site made or that lacks its token, or `None` to go ahead.
+pub fn spatter.internal.other_site(req: http.Request, endpoint: str) -> Option<http.Response> needs { Csrf } {
+    match Csrf.check(req, endpoint) {
+        .Fine => .None,
+        .OtherSite | .NoToken => .Some(http.Response.status_problem(403)),
+        .OldToken => .Some(http.Response.html(403, plain_page("This page is out of date", "Go back, reload it and try again."))),
+    }
+}

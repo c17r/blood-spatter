@@ -1,11 +1,15 @@
 /// What spatter's layers share while an app runs.
 ///
-/// Covers [[spatter.Base]], [[AppState]], [[AppOptions]], [[Caller]].
+/// Covers [[spatter.Base]], [[AppState]], [[AppOptions]], [[Caller]], [[RequestCookies]].
 namespace spatter
 
-/// What spatter's own layers stand on: a silent log, [[AppState]], plain error pages, and no background jobs. Part of [[spatter.Defaults]].
+/// What spatter's own layers stand on: a silent log, [[AppState]], plain error pages, checks and
+/// messages for forms, and no background jobs or list of sign-ins. Part of [[spatter.Defaults]].
 /// An app that lists layers of its choice instead of those lists this one last.
-pub bundle spatter.Base = { AppState.Memory, ErrorPage.Plain, std.Log.Null, spatter.Jobs.Handlers.None, spatter.Jobs.Source.None }
+pub bundle spatter.Base = {
+    Csrf.Checked, Message.InCookie, Auth.SignIns.NotKept, AppState.Memory, ErrorPage.Plain, std.Log.Null,
+    spatter.Jobs.Handlers.None, spatter.Jobs.Source.None
+}
 
 /// Someone who signed in.
 @derive(std.Json, Eq, Show)
@@ -14,9 +18,14 @@ pub struct Caller { pub name: str, pub roles: Vec<str> }
 /// The settings layers need. [[run]] fills them in.
 pub struct AppOptions {
     pub secret: str = "",
+    /// Random, and new every time the app starts.
+    pub seed: str = "",
     pub token_seconds: u64 = 3600,
     pub cookie_seconds: u64 = 1209600,
     pub secure_cookies: bool = true,
+    pub sign_in_page: str = "",
+    pub csrf_tokens: bool = false,
+    pub session_seconds: u64 = 7200,
     pub limit_per_minute: u64 = 0,
     pub address_header: str = "",
     pub cors_origins: Vec<str> = [],
@@ -29,17 +38,31 @@ pub struct AppOptions {
     pub refresh: str = "",
 }
 
-/// Who sent the request being handled, and the settings.
+/// What a request leaves behind: its `Set-Cookie` values, and whether its answer is only for whoever
+/// asked.
+pub struct RequestEnd { pub cookies: Vec<str>, pub personal: bool }
+
+/// Who sent the request being handled, what layers remember about it, and the settings.
 ///
-/// Several requests are handled at a time, each by a task of its own, so the caller and the cookie
-/// belong to the task that asks. Whoever sets the caller puts back the one before. A task that a
+/// Several requests are handled at a time, each by a task of its own, so the caller, the cookies and
+/// the notes belong to the task that asks. Whoever sets the caller puts back the one before. A task that a
 /// handler starts with `fork` has no caller: ask before starting it, and give it the answer.
 pub shareable service AppState default AppState.Memory {
     fn caller() -> Option<Caller>
     fn set_caller(caller: Option<Caller>) -> ()
-    /// The `Set-Cookie` value for the response being made, or `""`.
-    fn set_cookie(value: str) -> ()
-    fn take_cookie() -> str
+    /// Starts a request with its `Cookie` header. `false` when a layer further out already did, which
+    /// then also ends it.
+    fn begin(cookies: str) -> bool
+    fn finish() -> RequestEnd
+    /// The value the browser sent for cookie `name`.
+    fn cookie(name: str) -> Option<str>
+    /// Adds a `Set-Cookie` value to the answer, in place of one for the same cookie.
+    fn set_cookie(line: str) -> ()
+    /// Remembers something until the request ends.
+    fn keep(key: str, value: str) -> ()
+    fn kept(key: str) -> Option<str>
+    /// A text nobody can guess, different every time.
+    fn unique() -> str
     fn options() -> AppOptions
     fn configure(options: AppOptions) -> ()
     /// Says that the app has a layer: `token` or `cookie` for signing in, or `docs`. [[run]] then
@@ -59,23 +82,57 @@ pub shareable service AppState default AppState.Memory {
 }
 
 /// What belongs to the request that task `job` handles.
-priv struct TaskState { priv job: u64, priv caller: Option<Caller>, priv cookie: str }
+priv struct TaskState {
+    priv job: u64, priv caller: Option<Caller>, priv open: bool, priv sent: str, priv cookies: Vec<str>, priv notes: Vec<(str, str)>,
+}
 
-priv fn caller_of(tasks: Vec<TaskState>, job: u64) -> Option<Caller> {
-    for t in tasks { if t.job == job { return t.caller.clone() } }
+priv fn task_at(tasks: Vec<TaskState>, job: u64) -> Option<u64> {
+    for i in 0..tasks.len() { if tasks[i].job == job { return .Some(i) } }
     .None
 }
 
-priv fn cookie_for(tasks: Vec<TaskState>, job: u64) -> str {
-    for t in tasks { if t.job == job { return t.cookie.clone() } }
-    ""
+/// The place of the state of `job`, which is made when it isn't there.
+priv fn place_for(mut tasks: Vec<TaskState>, job: u64) -> u64 {
+    if task_at(tasks, job) is .Some(i) { return i }
+    tasks.push(TaskState { job, caller: .None, open: false, sent: "", cookies: [], notes: [] })
+    tasks.len() - 1
 }
 
-/// Replaces what belongs to `job`. Nothing is kept for a task without a caller or a cookie.
-priv fn put_task(mut tasks: Vec<TaskState>, job: u64, caller: Option<Caller>, cookie: str) {
-    tasks.retain({ t => t.job != job })
-    if caller is .Some(_) || cookie != "" { tasks.push(TaskState { job, caller: caller.clone(), cookie: cookie.clone() }) }
+/// Keeps nothing for a task without a caller that isn't handling a request.
+priv fn tidy_up(mut tasks: Vec<TaskState>, job: u64) {
+    tasks.retain({ t => t.job != job || t.open || t.caller is .Some(_) || !t.notes.is_empty() || !t.cookies.is_empty() })
 }
+
+priv fn begin_task(mut tasks: Vec<TaskState>, job: u64, cookies: str) -> bool {
+    let i = place_for(mut tasks, job)
+    if tasks[i].open { return false }
+    tasks[i].open = true
+    tasks[i].sent = cookies.clone()
+    tasks[i].cookies = []
+    tasks[i].notes = []
+    true
+}
+
+priv fn finish_task(mut tasks: Vec<TaskState>, job: u64) -> RequestEnd {
+    let i = place_for(mut tasks, job)
+    let end = RequestEnd { cookies: tasks[i].cookies.clone(), personal: note_in(tasks[i].notes, PERSONAL) is .Some(_) }
+    tasks[i].open = false
+    tasks[i].sent = ""
+    tasks[i].cookies = []
+    tasks[i].notes = []
+    tidy_up(mut tasks, job)
+    end
+}
+
+/// The note that says the answer is only for whoever asked.
+priv const PERSONAL: str = "personal"
+
+priv fn note_in(notes: Vec<(str, str)>, key: str) -> Option<str> {
+    for (k, value) in notes { if k == key { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn cookie_name(line: str) -> str { line.split("=")[0].clone() }
 
 /// Answers that never got sent, because a layer of the app replaced them. More than there can be
 /// connections, so that none is dropped before it starts.
@@ -103,40 +160,63 @@ priv fn forget(mut f: Files, conn: u64) {
     for id in gone { let _ = f.all.remove(id) }
 }
 
-priv struct AppStateData { priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str, priv files: Files }
+priv struct AppStateData { priv counted: u64, priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str, priv files: Files }
 
 pub layer AppState.Memory: AppState {
     let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
-        AppStateData { tasks: [], options: AppOptions {}, layers: [], openapi: "", files: Files { next: 0, all: std.Map.new<u64, Sending>() } }
+        AppStateData { counted: 0, tasks: [], options: AppOptions {}, layers: [], openapi: "", files: Files { next: 0, all: std.Map.new<u64, Sending>() } }
     )
 
     fn caller() -> Option<Caller> {
         let job = std.tasks.job_id()
-        std.sync.Shared.with_mutex(state, { s => caller_of(s.tasks, job) })
+        std.sync.Shared.with_mutex(state, { s => match task_at(s.tasks, job) { .Some(i) => s.tasks[i].caller.clone(), .None => .None } })
     }
     fn set_caller(caller: Option<Caller>) -> () {
         let job = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            let cookie = cookie_for(s.tasks, job)
-            put_task(mut s.tasks, job, caller, cookie)
+            let i = place_for(mut s.tasks, job)
+            s.tasks[i].caller = caller.clone()
+            tidy_up(mut s.tasks, job)
         })
     }
-    fn set_cookie(value: str) -> () {
+    fn begin(cookies: str) -> bool {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut s => begin_task(mut s.tasks, job, cookies) })
+    }
+    fn finish() -> RequestEnd {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut s => finish_task(mut s.tasks, job) })
+    }
+    fn cookie(name: str) -> Option<str> {
+        let job = std.tasks.job_id()
+        let sent = std.sync.Shared.with_mutex(state, { s => match task_at(s.tasks, job) { .Some(i) => s.tasks[i].sent.clone(), .None => "" } })
+        http.Cookie.get(sent, name)
+    }
+    fn set_cookie(line: str) -> () {
         let job = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            let caller = caller_of(s.tasks, job)
-            put_task(mut s.tasks, job, caller, value)
+            let i = place_for(mut s.tasks, job)
+            let name = cookie_name(line)
+            s.tasks[i].cookies.retain({ c => cookie_name(c) != name })
+            s.tasks[i].cookies.push(line.clone())
         })
     }
-    fn take_cookie() -> str {
+    fn keep(key: str, value: str) -> () {
         let job = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            let value = cookie_for(s.tasks, job)
-            if value != "" {
-                let caller = caller_of(s.tasks, job)
-                put_task(mut s.tasks, job, caller, "")
-            }
-            value
+            let i = place_for(mut s.tasks, job)
+            s.tasks[i].notes.retain({ n => n.0 != key })
+            s.tasks[i].notes.push((key.clone(), value.clone()))
+        })
+    }
+    fn kept(key: str) -> Option<str> {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { s => match task_at(s.tasks, job) { .Some(i) => note_in(s.tasks[i].notes, key), .None => .None } })
+    }
+    fn unique() -> str {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.counted += 1
+            hash_of("${s.options.seed} ${s.counted}")
         })
     }
     fn options() -> AppOptions { std.sync.Shared.with_mutex(state, { s => s.options.clone() }) }
@@ -149,4 +229,45 @@ pub layer AppState.Memory: AppState {
     fn sent(id: u64, conn: u64, count: u64) -> () { std.sync.Shared.with_mutex(state, { mut s => move_on(mut s.files, id, conn, count) }) }
     fn hung_up(conn: u64) -> () { std.sync.Shared.with_mutex(state, { mut s => forget(mut s.files, conn) }) }
     fn set_openapi(text: str) -> () { std.sync.Shared.with_mutex(state, { mut s => s.openapi = text.clone() }) }
+}
+
+priv fn hash_of(text: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text))) }
+
+/// Starts a request. Give what this returns to [[close_request]].
+priv fn open_request(req: http.Request) -> bool needs { AppState } { AppState.begin(req.header("Cookie") ?? "") }
+
+/// Adds the cookies that were set while `res` was made, when `opened`.
+priv fn close_request(opened: bool, move res: http.Response) -> http.Response needs { AppState } {
+    if !opened { return res }
+    let end = AppState.finish()
+    for line in end.cookies { res = res.with_added_header("Set-Cookie", line) }
+    if end.cookies.is_empty() && !end.personal { return res }
+    // Nobody else may get this answer from a cache, whatever the app said about it.
+    let caching = std.text.lower(res.header("Cache-Control") ?? "")
+    if caching.contains("private") || caching.contains("no-store") { return res }
+    res.with_header("Cache-Control", if end.cookies.is_empty() { "private" } else { "no-store" })
+}
+
+/// Used instead of `app.secret` and the seed where there is neither, which is only in tests.
+priv const NO_SECRET: str = "only for tests, never for an app"
+
+/// Signs what doesn't have to outlive the app, and so works without `app.secret`.
+priv fn signing_key() -> str needs { AppState } {
+    let o = AppState.options()
+    if o.secret != "" { o.secret } else if o.seed != "" { o.seed } else { NO_SECRET }
+}
+
+/// A cookie that scripts can't read. Without `max_age` it goes when the browser closes.
+priv fn cookie_line(name: str, value: str, max_age: Option<u64>) -> str needs { AppState } {
+    http.Cookie.format(name, value, http.CookieOptions { secure: AppState.options().secure_cookies, max_age }) ?? ""
+}
+
+/// Lets handlers set cookies, which sessions, messages and tokens for forms do. Part of
+/// [[spatter.Defaults]].
+pub layer RequestCookies: http.App needs { http.App, AppState } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let opened = open_request(req)
+        close_request(opened, http.App.handle(mut req))
+    }
+    ..
 }

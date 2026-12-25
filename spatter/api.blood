@@ -156,6 +156,7 @@ namespace spatter
         spatter.auth,
         spatter.limit,
         spatter.docs,
+        spatter.from_other_sites,
         spatter.internal.asks_description,
         spatter.internal.choices,
         spatter.internal.describe,

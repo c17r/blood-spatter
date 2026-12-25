@@ -34,6 +34,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.RequestLog` | Logs each request and answers with `X-Request-Id`. Anything a handler logs through `std.Log` carries the same ID |
 | `spatter.SecurityHeaders` | Adds `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` unless the app set them |
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457). Browsers get a [page](../docs/pages.md#errors) |
+| `spatter.RequestCookies` | Lets handlers set cookies. [Sessions, messages and tokens in forms](../docs/forms.md) need it |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
 | `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
@@ -84,7 +85,7 @@ A body that breaks a rule is answered with `422` and every invalid field at once
 Limits:
 
 - Blood 0.0.23 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
-- Only JSON bodies are explained this way. For forms, and for path and query parameters, Blood stops at the first invalid one.
+- [Forms on a page](../docs/forms.md) say the same next to each field. For path and query parameters, and for `@http.form` in an API, Blood stops at the first invalid one.
 - In a type that contains itself, the inner ones are reported as a whole.
 
 ## Sign-in and permissions
@@ -132,7 +133,7 @@ Then say in `main` what the app accepts: `spatter.Auth.Cookie`, `spatter.Auth.Jw
 provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Auth.Cookie, spatter.Defaults } { .. }
 ```
 
-Set `auth.secret` to at least 32 random characters, for example from `openssl rand -hex 32`. Keep it out of your repository. The app doesn't start without it.
+Set `app.secret` to at least 32 random characters, for example from `openssl rand -hex 32`. Keep it out of your repository. The app doesn't start without it.
 
 In tests, `spatter.Auth.Test` needs no secret:
 
@@ -145,7 +146,8 @@ provide { Todos.Memory, Todos.Http.App, spatter.Auth.Test, spatter.Defaults } {
 
 Good to know:
 
-- A sign-in is valid until it expires. Taking away a role, or signing out, doesn't end cookies and tokens that were copied elsewhere. Changing `auth.secret` ends all of them.
+- A sign-in is valid until it expires. Taking away a role, or signing out, doesn't end cookies and tokens that were copied elsewhere. Changing `app.secret` ends all of them. With `spatter.sql.SignIns` you can [end cookies early](../docs/forms.md#end-sign-ins-early).
+- Pages can send strangers to a [sign-in page](../docs/forms.md#sign-in-pages).
 - Cookies are only sent over HTTPS, except when `SPATTER_ENV` is `development`. Other sites can't send them along with a form or a script, but they can with a link, so a `GET` should never change anything.
 - Always use `spatter.Api` or `spatter.Pages` with `@spatter.auth`. On a service that derives Blood's plain `http.Api`, it **compiles and protects nothing**.
 
@@ -243,9 +245,12 @@ Sources, where later ones win and every file is optional:
 | `server.workers` | 4 for each processor, at least 8 | How many requests are handled at a time |
 | `server.shutdown_ms` | `5000` | How long open requests, and then background jobs, may take to finish |
 | `jobs.workers` | `2` | How many background jobs run at a time. `0` leaves them to other copies of the app |
-| `auth.secret` | | Signs cookies and tokens. Needed for sign-in |
+| `app.secret` | | Signs cookies and tokens. Needed for sign-in and for `csrf.tokens` |
 | `auth.cookie_days` | `14` | How long a sign-in with a cookie lasts |
 | `auth.token_minutes` | `60` | How long a token is accepted |
+| `auth.sign_in_page` | | Where strangers go from a page they have to sign in for |
+| `csrf.tokens` | `false` | Whether forms need a token as well |
+| `session.idle_minutes` | `120` | How long a session lasts without being used |
 | `limit.per_minute` | `0` | Requests per caller to the whole app. `0` is no limit |
 | `limit.address_header` | | Header your proxy puts the caller's address in |
 | `cors.origins` | | Sites whose pages may call the app |
@@ -293,6 +298,8 @@ See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS
 ### Pages
 
 `@derive(spatter.Pages)` turns the functions of a service into HTML pages, `spatter.PublicFiles` serves images, styles and scripts, and `spatter.asset(..)` gives their addresses. The HTML can be in template files. See the [guide](../docs/pages.md).
+
+`spatter.Form<..>` takes forms and shows them again with their errors, `spatter.Session` remembers things about a visitor, and `spatter.Message` leaves a message for the next page. Other sites can't send forms to your pages. See the [guide](../docs/forms.md).
 
 ### Background jobs
 

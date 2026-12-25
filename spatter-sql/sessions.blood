@@ -1,0 +1,110 @@
+/// Sessions and sign-ins in the app's own database.
+///
+/// Covers [[spatter.sql.Sessions]], [[SignIns]].
+namespace spatter.sql
+
+/// Keeps sessions in the database behind `sql.Db`, in the table `spatter_sessions`, which it makes
+/// when it isn't there. Works with SQLite and PostgreSQL, also with several copies of the app.
+pub bundle spatter.sql.Sessions = { spatter.Session.Kept, SessionStore }
+
+/// Each value has a row of its own, so requests that change different ones at the same time don't
+/// undo each other's work.
+pub layer SessionStore: spatter.Session.Store needs { sql.Db } fails { sql.Error } {
+    let made: bool = make_sessions()?
+
+    fn load(id: str, seconds: u64) -> Vec<spatter.Session.Entry> fails { spatter.Session.Error } {
+        try {
+            let rows = sql"SELECT key, json, until - ${clock()} AS remaining FROM spatter_sessions WHERE id = $id AND until > ${clock()} ORDER BY key".query_as<SessionRow>()?
+            // Written now and then, rather than each time somebody looks.
+            if rows.any({ r => r.remaining < seconds.to_i64() * 1000 }) {
+                let _ = sql"UPDATE spatter_sessions SET until = ${session_end(seconds)} WHERE id = $id".exec()?
+            }
+            [spatter.Session.Entry { key: r.key.clone(), json: r.json.clone() } for r in rows]
+        } catch { e => fail session_trouble(e) }
+    }
+    fn put(id: str, entry: spatter.Session.Entry, seconds: u64) -> () fails { spatter.Session.Error } {
+        try {
+            let known = sql"SELECT COUNT(*) FROM spatter_sessions WHERE id = $id".scalar<i64>()? > 0
+            if !known { let _ = sql"DELETE FROM spatter_sessions WHERE until <= ${clock()}".exec()? }
+            let _ = sql"INSERT INTO spatter_sessions(id, key, json, until) VALUES($id, ${entry.key}, ${entry.json}, ${session_end(seconds)}) ON CONFLICT(id, key) DO UPDATE SET json = excluded.json, until = excluded.until".exec()?
+        } catch { e => fail session_trouble(e) }
+    }
+    fn remove(id: str, key: str) -> () fails { spatter.Session.Error } {
+        try { let _ = sql"DELETE FROM spatter_sessions WHERE id = $id AND key = $key".exec()? } catch { e => fail session_trouble(e) }
+    }
+    fn clear(id: str) -> () fails { spatter.Session.Error } {
+        try { let _ = sql"DELETE FROM spatter_sessions WHERE id = $id".exec()? } catch { e => fail session_trouble(e) }
+    }
+}
+
+@derive(sql.Row)
+priv struct SessionRow { key: str, json: str, remaining: i64 }
+
+priv fn session_trouble(e: sql.Error) -> spatter.Session.Error { spatter.Session.Error { message: "$e" } }
+
+/// When a session used now ends. A tenth later than it has to, which is what makes it possible not
+/// to write it down for every request.
+priv fn session_end(seconds: u64) -> sql.Query needs { sql.Db } {
+    let ms = seconds.to_i64() * 1100
+    sql"${clock()} + $ms"
+}
+
+/// Remembers in the database behind `sql.Db` who is signed in with a cookie, so that
+/// `spatter.Auth.sign_ins` can list it and `spatter.Auth.sign_out_everywhere` can end it. Makes the
+/// table `spatter_sign_ins` when it isn't there. Works with SQLite and PostgreSQL.
+///
+/// Asks the database once for every request of someone who is signed in. Whoever signed in before the
+/// app had this layer has to do so again.
+pub layer SignIns: spatter.Auth.SignIns needs { sql.Db, spatter.Auth.SignIns } fails { sql.Error } {
+    let made: bool = make_sign_ins()?
+
+    fn kept() -> bool { true }
+    fn add(id: str, name: str, browser: str, seconds: u64) -> () fails { spatter.Auth.Error } {
+        let ms = seconds.to_i64() * 1000
+        try {
+            let _ = sql"DELETE FROM spatter_sign_ins WHERE until <= ${clock()}".exec()?
+            let _ = sql"INSERT INTO spatter_sign_ins(id, name, browser, since, until) VALUES($id, $name, $browser, ${clock()}, ${clock()} + $ms)".exec()?
+        } catch { e => fail sign_in_trouble(e) }
+    }
+    fn has(id: str) -> bool fails { spatter.Auth.Error } {
+        try { sql"SELECT COUNT(*) FROM spatter_sign_ins WHERE id = $id AND until > ${clock()}".scalar<i64>()? > 0 } catch { e => fail sign_in_trouble(e) }
+    }
+    fn end(id: str) -> () fails { spatter.Auth.Error } {
+        try { let _ = sql"DELETE FROM spatter_sign_ins WHERE id = $id".exec()? } catch { e => fail sign_in_trouble(e) }
+    }
+    fn end_all(name: str) -> u64 fails { spatter.Auth.Error } {
+        try { sql"DELETE FROM spatter_sign_ins WHERE name = $name AND until > ${clock()}".exec()?.to_u64() } catch { e => fail sign_in_trouble(e) }
+    }
+    fn list(name: str) -> Vec<spatter.SignIn> fails { spatter.Auth.Error } {
+        let rows = try {
+            sql"SELECT name, browser, since, until FROM spatter_sign_ins WHERE name = $name AND until > ${clock()} ORDER BY since DESC, id".query_as<SignInRow>()?
+        } catch { e => fail sign_in_trouble(e) }
+        [spatter.SignIn {
+            name: r.name.clone(), browser: r.browser.clone(), since: spatter.internal.time_text(r.since), until: spatter.internal.time_text(r.until),
+        } for r in rows]
+    }
+}
+
+@derive(sql.Row)
+priv struct SignInRow { name: str, browser: str, since: i64, until: i64 }
+
+priv fn sign_in_trouble(e: sql.Error) -> spatter.Auth.Error { spatter.Auth.Error { message: "$e" } }
+
+priv fn big_number() -> str needs { sql.Db } { if sql.Db.dialect() == .Postgres { "BIGINT" } else { "INTEGER" } }
+
+priv fn make_sessions() -> bool needs { sql.Db } fails { sql.Error } {
+    let big = big_number()
+    run_steps([
+        "CREATE TABLE IF NOT EXISTS spatter_sessions(id TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL, until $big NOT NULL, PRIMARY KEY(id, key))",
+        "CREATE INDEX IF NOT EXISTS spatter_sessions_until ON spatter_sessions(until)",
+    ])?
+}
+
+priv fn make_sign_ins() -> bool needs { sql.Db } fails { sql.Error } {
+    let big = big_number()
+    run_steps([
+        "CREATE TABLE IF NOT EXISTS spatter_sign_ins(id TEXT PRIMARY KEY, name TEXT NOT NULL, browser TEXT NOT NULL, since $big NOT NULL, until $big NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS spatter_sign_ins_name ON spatter_sign_ins(name)",
+        "CREATE INDEX IF NOT EXISTS spatter_sign_ins_until ON spatter_sign_ins(until)",
+    ])?
+}

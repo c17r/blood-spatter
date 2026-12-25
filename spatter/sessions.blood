@@ -1,0 +1,221 @@
+/// What a site remembers about a visitor between requests, signed in or not.
+///
+/// Covers [[Session]], [[spatter.Session.Memory]], [[Message]], [[spatter.redirect_back]].
+namespace spatter
+
+/// The place where sessions are kept didn't work, for example because the database is down. A page
+/// that fails with it answers `500`.
+@derive(Eq, Show)
+pub struct spatter.Session.Error { pub message: str }
+
+impl http.Status for spatter.Session.Error { fn status(e: Self) -> u16 { 500 } }
+
+/// The session of whoever sent the request, as JSON. Use [[Session.get]] and [[Session.set]].
+pub service Session {
+    fn read(key: str) -> Option<str> fails { spatter.Session.Error }
+    fn write(key: str, json: str) -> () fails { spatter.Session.Error }
+    /// Forgets what is kept under `key`.
+    fn remove(key: str) -> () fails { spatter.Session.Error }
+    /// Forgets everything, and the cookie.
+    fn clear() -> () fails { spatter.Session.Error }
+}
+
+/// Keeps `value` for this visitor under `key`. The first time, the browser gets a cookie.
+///
+/// A session ends after `session.idle_minutes` without being used.
+pub fn Session.set<T: std.Json>(key: str, value: T) needs { Session } fails { spatter.Session.Error } {
+    Session.write(key, std.json.encode(value))?
+}
+
+/// What is kept for this visitor under `key`. `None` as well when it isn't a `T`, which happens when
+/// a new version of the app changed the type.
+pub fn Session.get<T: std.Json>(key: str) -> Option<T> needs { Session } fails { spatter.Session.Error } {
+    let .Some(json) = Session.read(key)? else { return .None }
+    try { .Some(std.json.decode<T>(json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One value in a session.
+@derive(std.Json, Eq, Show)
+pub struct spatter.Session.Entry { pub key: str, pub json: str }
+
+/// Where sessions are kept. A session is there as long as it holds something. `id` is a hash of what
+/// is in the cookie, so nobody can take over a session with what they read here.
+pub service spatter.Session.Store {
+    /// Everything in session `id`, which then lasts `seconds` longer. Empty when there is none.
+    fn load(id: str, seconds: u64) -> Vec<spatter.Session.Entry> fails { spatter.Session.Error }
+    fn put(id: str, entry: spatter.Session.Entry, seconds: u64) -> () fails { spatter.Session.Error }
+    fn remove(id: str, key: str) -> () fails { spatter.Session.Error }
+    fn clear(id: str) -> () fails { spatter.Session.Error }
+}
+
+/// Keeps sessions in this process. They are gone when it stops, and other copies of the app don't
+/// have them.
+pub bundle spatter.Session.Memory = { Session.Kept, spatter.Session.Store.Memory }
+
+/// The name of the session cookie.
+pub const SESSION_COOKIE: str = "spatter_session"
+
+/// The notes that hold this session's id and what was loaded.
+priv const SESSION_NOTE: str = "session"
+
+/// The id of the session of this request, or `""`.
+priv fn session_id() -> str needs { AppState } { AppState.kept(SESSION_COOKIE) ?? AppState.cookie(SESSION_COOKIE) ?? "" }
+
+/// What is in the session. Asks the store once per request, and only when someone wants to know.
+priv fn entries() -> Vec<spatter.Session.Entry> needs { AppState, spatter.Session.Store } fails { spatter.Session.Error } {
+    if AppState.kept(SESSION_NOTE) is .Some(json) {
+        return std.json.decode<Vec<spatter.Session.Entry>>(json) catch { std.json.Bad { .. } => return [] }
+    }
+    let id = session_id()
+    let found: Vec<spatter.Session.Entry> = if id == "" { [] } else { spatter.Session.Store.load(hash_of(id), AppState.options().session_seconds)? }
+    AppState.keep(PERSONAL, "1")
+    AppState.keep(SESSION_NOTE, std.json.encode(found))
+    found
+}
+
+/// [[Session]] in the store below, found by a cookie.
+pub layer Session.Kept: Session needs { AppState, spatter.Session.Store } {
+    fn read(key: str) -> Option<str> fails { spatter.Session.Error } {
+        for e in entries()? { if e.key == key { return .Some(e.json.clone()) } }
+        .None
+    }
+    fn write(key: str, json: str) -> () fails { spatter.Session.Error } {
+        let all = entries()?
+        let entry = spatter.Session.Entry { key: key.clone(), json: json.clone() }
+        // An id the store doesn't know may come from someone else, so it is never used.
+        if all.is_empty() {
+            let id = AppState.unique()
+            AppState.keep(SESSION_COOKIE, id)
+            AppState.set_cookie(cookie_line(SESSION_COOKIE, id, .None))
+        }
+        spatter.Session.Store.put(hash_of(session_id()), entry, AppState.options().session_seconds)?
+        all.retain({ e => e.key != key })
+        all.push(entry)
+        AppState.keep(SESSION_NOTE, std.json.encode(all))
+    }
+    fn remove(key: str) -> () fails { spatter.Session.Error } {
+        let all = entries()?
+        if !all.any({ e => e.key == key }) { return }
+        spatter.Session.Store.remove(hash_of(session_id()), key)?
+        all.retain({ e => e.key != key })
+        AppState.keep(SESSION_NOTE, std.json.encode(all))
+    }
+    fn clear() -> () fails { spatter.Session.Error } {
+        let id = session_id()
+        if id == "" { return }
+        spatter.Session.Store.clear(hash_of(id))?
+        AppState.keep(SESSION_COOKIE, "")
+        AppState.keep(SESSION_NOTE, "[]")
+        AppState.set_cookie(cookie_line(SESSION_COOKIE, "", .Some(0)))
+    }
+}
+
+priv struct StoredSession { priv until: u64, priv entries: Vec<spatter.Session.Entry> }
+
+pub layer spatter.Session.Store.Memory: spatter.Session.Store {
+    let sessions: std.sync.Shared<std.sync.Mutex<std.Map<str, StoredSession>>> = std.sync.Shared.new_mutex<std.Map<str, StoredSession>>(std.Map.new<str, StoredSession>())
+
+    fn load(id: str, seconds: u64) -> Vec<spatter.Session.Entry> fails { spatter.Session.Error } {
+        let now = std.perf.now_ns()
+        std.sync.Shared.with_mutex(sessions, { mut all =>
+            let .Some(found) = all.get_cloned(id) else { return [] }
+            if found.until <= now { let _ = all.remove(id); return [] }
+            found.until = now + seconds * 1000000000
+            let entries = found.entries.clone()
+            let _ = all.insert(id.clone(), found)
+            entries
+        })
+    }
+    fn put(id: str, entry: spatter.Session.Entry, seconds: u64) -> () fails { spatter.Session.Error } {
+        let now = std.perf.now_ns()
+        std.sync.Shared.with_mutex(sessions, { mut all =>
+            let found = all.get_cloned(id)
+            if found is .None {
+                let over = [k.clone() for (k, s) in all.entries() if s.until <= now]
+                for k in over { let _ = all.remove(k) }
+            }
+            let entries = match found { .Some(s) => s.entries.clone(), .None => [] }
+            entries.retain({ e => e.key != entry.key })
+            entries.push(entry.clone())
+            let _ = all.insert(id.clone(), StoredSession { until: now + seconds * 1000000000, entries })
+        })
+    }
+    fn remove(id: str, key: str) -> () fails { spatter.Session.Error } {
+        std.sync.Shared.with_mutex(sessions, { mut all =>
+            let .Some(found) = all.get_cloned(id) else { return }
+            found.entries.retain({ e => e.key != key })
+            if found.entries.is_empty() { let _ = all.remove(id) } else { let _ = all.insert(id.clone(), found) }
+        })
+    }
+    fn clear(id: str) -> () fails { spatter.Session.Error } { std.sync.Shared.with_mutex(sessions, { mut all => let _ = all.remove(id) }) }
+}
+
+/// A message for the next page this visitor sees, such as "Saved!" after a redirect. It needs no
+/// session: the browser keeps it in a small signed cookie. Part of [[spatter.Base]].
+pub service Message {
+    /// Replaces a message that nobody has seen yet. At most about 1000 characters are kept.
+    fn set(text: str) -> ()
+    /// The message, which is gone after this.
+    fn take() -> Option<str>
+}
+
+priv const MESSAGE_COOKIE: str = "spatter_message"
+
+/// Longest message in bytes. Signed, it is a bit more than twice as long, and browsers drop cookies
+/// of more than 4096.
+priv const MAX_MESSAGE: u64 = 1500
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= MAX_MESSAGE { return text.clone() }
+    // Not in the middle of a character.
+    let end = MAX_MESSAGE
+    while text.byte(end) & 192 == 128 { end -= 1 }
+    "${text[0..end].clone()}.."
+}
+
+pub layer Message.InCookie: Message needs { AppState } {
+    fn set(text: str) -> () {
+        let kept = shortened(text)
+        AppState.keep(MESSAGE_COOKIE, kept)
+        // The word in front keeps a message from being taken for anything else that is signed.
+        AppState.set_cookie(cookie_line(MESSAGE_COOKIE, http.Cookie.sign(std.bytes.of_str(signing_key()), "message $kept"), .Some(600)))
+    }
+    fn take() -> Option<str> {
+        AppState.keep(PERSONAL, "1")
+        let sent = AppState.cookie(MESSAGE_COOKIE)
+        let text = AppState.kept(MESSAGE_COOKIE) ?? {
+            let payload = http.Cookie.verify(std.bytes.of_str(signing_key()), sent ?? "") ?? ""
+            if payload.starts_with("message ") { payload[8..payload.len()].clone() } else { "" }
+        }
+        if text != "" || sent is .Some(_) { AppState.set_cookie(cookie_line(MESSAGE_COOKIE, "", .Some(0))) }
+        AppState.keep(MESSAGE_COOKIE, "")
+        if text == "" { .None } else { .Some(text) }
+    }
+}
+
+/// Remembers which page a stranger wanted to see.
+priv const RETURN_COOKIE: str = "spatter_return"
+
+/// Whether `to` is an address on this site: `/orders`, and not `//elsewhere.com`.
+priv fn is_local(to: str) -> bool {
+    to.starts_with("/") && !to.starts_with("//") && !to.contains("\\") && std.bytes.of_str(to).all({ b => b > 32 && b != 127 })
+}
+
+/// Sends whoever sent `req` to the sign-in page.
+priv fn to_sign_in(req: http.Request, page: str) -> http.Response needs { AppState } {
+    let res = spatter.redirect(page).with_header("Cache-Control", "no-store")
+    if !(req.method() is .Get) { return res }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let wanted = "${path_of(req)}${if query == "" { "" } else { "?$query" }}"
+    if wanted.len() > 2000 || !is_local(wanted) { return res }
+    let line = cookie_line(RETURN_COOKIE, wanted, .Some(3600))
+    if line == "" { res } else { res.with_added_header("Set-Cookie", line) }
+}
+
+/// Sends the browser to the page it wanted before it had to sign in, or else to `otherwise`. Only ever
+/// to a page of this site.
+pub fn spatter.redirect_back(otherwise: str) -> http.Response needs { AppState } {
+    let .Some(wanted) = AppState.cookie(RETURN_COOKIE) else { return spatter.redirect(otherwise) }
+    AppState.set_cookie(cookie_line(RETURN_COOKIE, "", .Some(0)))
+    spatter.redirect(if is_local(wanted) { wanted } else { otherwise })
+}

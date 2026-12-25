@@ -1,0 +1,216 @@
+/// Tests for `sessions.blood`, `csrf.blood` and signing in to pages.
+namespace spatter
+
+@derive(std.Json, spatter.FormFields)
+priv struct Pick { pub item: SeatName }
+
+@derive(spatter.Pages)
+priv service Kiosk {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.get(path: "/basket")
+    fn basket() -> html.Html fails { spatter.Session.Error }
+
+    @http.post(path: "/basket")
+    @http.form(form)
+    fn add(form: spatter.Form<Pick>) -> http.Response fails { spatter.Session.Error }
+
+    @http.delete(path: "/basket")
+    fn empty() -> http.Response fails { spatter.Session.Error }
+
+    @http.get(path: "/quiet")
+    fn quiet() -> html.Html
+
+    @http.get(path: "/orders/{id}")
+    @spatter.auth
+    fn order(id: u64) -> html.Html
+
+    @http.post(path: "/orders")
+    @spatter.auth
+    fn reorder() -> html.Html
+
+    @http.post(path: "/sign-in/{name}")
+    fn enter(name: str) -> http.Response
+
+    @http.post(path: "/paid")
+    @spatter.from_other_sites
+    fn paid() -> http.Response
+}
+
+priv layer Kiosk.Real: Kiosk needs { AppState, Auth.Cookies, Csrf, Message, Session, User } {
+    fn home() -> html.Html {
+        html"<p>${Message.take() ?? "nothing new"}</p><form method=\"post\" action=\"/basket\">${spatter.csrf_token()}</form>"
+    }
+    fn basket() -> html.Html fails { spatter.Session.Error } {
+        let items = spatter.Session.get<Vec<str>>("items")? ?? []
+        html"${std.text.join(items, ",")}"
+    }
+    fn add(form: spatter.Form<Pick>) -> http.Response fails { spatter.Session.Error } {
+        let .Some(pick) = form.value else { return http.Response.status(422) }
+        let items = spatter.Session.get<Vec<str>>("items")? ?? []
+        let item: str = pick.item
+        items.push(item.clone())
+        spatter.Session.set("items", items)?
+        spatter.Session.set("count", items.len())?
+        Message.set("Added “${items[items.len() - 1]}”")
+        spatter.redirect("/")
+    }
+    fn empty() -> http.Response fails { spatter.Session.Error } { spatter.Session.clear()?; spatter.redirect("/") }
+    fn quiet() -> html.Html { html"quiet" }
+    fn order(id: u64) -> html.Html { html"order $id of ${User.name()}" }
+    fn reorder() -> html.Html { html"again" }
+    fn enter(name: str) -> http.Response { spatter.Auth.sign_in(name, []); spatter.redirect_back("/") }
+    fn paid() -> http.Response { http.Response.ok("thanks") }
+}
+
+priv bundle KioskApp = { Kiosk.Real, Kiosk.Http.App, spatter.Session.Memory, spatter.Auth.Test, spatter.Defaults }
+
+/// A browser that keeps its cookies as `name=value; ..`.
+priv struct Visitor { priv cookies: Vec<(str, str)> }
+
+priv fn new_visitor() -> Visitor { Visitor { cookies: [] } }
+
+priv fn browse(mut v: Visitor, method: http.Method, path: str, headers: str, body: str) -> http.Response needs { http.App } {
+    let line = std.text.join(["$name=$value" for (name, value) in v.cookies], "; ")
+    let head = if line == "" { headers.clone() } else { "${headers}Cookie: $line\r\n" }
+    let res = http.call(method, path, head, body)
+    for h in res.headers.split("\r\n") {
+        if !h.starts_with("Set-Cookie: ") { continue }
+        let pair = h[12..h.len()].clone().split(";")[0].clone()
+        let name = cookie_name(pair)
+        let value = pair[name.len() + 1..pair.len()].clone()
+        v.cookies.retain({ c => c.0 != name })
+        if value != "" { v.cookies.push((name, value)) }
+    }
+    res
+}
+
+test "a session keeps what a visitor chose, and nobody else sees it" {
+    provide { KioskApp } {
+        let ada = new_visitor()
+        assert body_of(browse(mut ada, .Get, "/basket", "", "")) == "" && ada.cookies.is_empty()
+        assert browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea").status == 303
+        let first = ada.cookies.find({ c => c.0 == SESSION_COOKIE })
+        assert first is .Some(_)
+        let res = browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Milk")
+        assert !res.headers.contains(SESSION_COOKIE) && res.header("Cache-Control") == .Some("no-store")
+        let seen = browse(mut ada, .Get, "/basket", "", "")
+        assert seen.header("Cache-Control") == .Some("private") && body_of(seen) == "Tea,Milk"
+
+        let bob = new_visitor()
+        assert body_of(browse(mut bob, .Get, "/basket", "", "")) == ""
+        // An id someone made up is replaced.
+        bob.cookies.push((SESSION_COOKIE, "chosen"))
+        assert browse(mut bob, .Post, "/basket", FORM_TYPE, "item=Jam").status == 303
+        let given = bob.cookies.find({ c => c.0 == SESSION_COOKIE })
+        assert given is .Some(_) && given != .Some((SESSION_COOKIE, "chosen")) && given != first
+
+        assert browse(mut ada, .Delete, "/basket", "", "").status == 303
+        assert !ada.cookies.any({ c => c.0 == SESSION_COOKIE }) && body_of(browse(mut ada, .Get, "/basket", "", "")) == ""
+        assert body_of(browse(mut bob, .Get, "/basket", "", "")) == "Jam"
+    }
+}
+
+test "sessions end when nobody uses them" {
+    provide { spatter.Session.Store.Memory } {
+        let e = spatter.Session.Entry { key: "a", json: "1" }
+        spatter.Session.Store.put("x", e, 100)?
+        assert spatter.Session.Store.load("x", 0)? == [e.clone()]
+        assert spatter.Session.Store.load("x", 100)?.is_empty()
+        spatter.Session.Store.put("y", e, 100)?
+        spatter.Session.Store.remove("y", "a")?
+        assert spatter.Session.Store.load("y", 100)?.is_empty()
+    }
+}
+
+test "a message is shown once" {
+    provide { KioskApp } {
+        let ada = new_visitor()
+        let _ = browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea")
+        assert body_of(browse(mut ada, .Get, "/quiet", "", "")) == "quiet"
+        assert body_of(browse(mut ada, .Get, "/", "", "")).contains("Added “Tea”")
+        assert body_of(browse(mut ada, .Get, "/", "", "")).contains("nothing new")
+        ada.cookies.push((MESSAGE_COOKIE, "616263.00"))
+        assert body_of(browse(mut ada, .Get, "/", "", "")).contains("nothing new")
+    }
+    provide { spatter.Base } {
+        Message.set("é".repeat(2000))
+        let long = Message.take() ?? ""
+        assert long.len() <= MAX_MESSAGE + 2 && long.ends_with("é..") && Message.take() is .None
+        Message.set("é".repeat(2000))
+        assert AppState.finish().cookies[0].len() < 4096
+    }
+}
+
+test "other sites can't send forms" {
+    provide { KioskApp } {
+        let cases: Vec<(str, u16)> = [
+            ("", 303), ("Sec-Fetch-Site: same-origin\r\n", 303), ("Sec-Fetch-Site: none\r\n", 303),
+            ("Sec-Fetch-Site: cross-site\r\n", 403), ("Sec-Fetch-Site: same-site\r\n", 403),
+            ("Origin: https://shop.test\r\nHost: shop.test\r\n", 303), ("Origin: https://evil.test\r\nHost: shop.test\r\n", 403),
+            ("Origin: null\r\nHost: shop.test\r\n", 403),
+        ]
+        for (headers, status) in cases { assert http.call(.Post, "/basket", "$FORM_TYPE$headers", "item=Tea").status == status }
+        let no = http.call(.Post, "/basket", "${FORM_TYPE}Sec-Fetch-Site: cross-site\r\n", "item=Tea")
+        assert no.content_type.starts_with("text/html") && body_of(no).contains("Not allowed")
+        assert http.call(.Get, "/quiet", "Sec-Fetch-Site: cross-site\r\n", "").status == 200
+        assert http.call(.Post, "/paid", "Sec-Fetch-Site: cross-site\r\n", "").status == 200
+    }
+}
+
+priv fn token_on(page: str) -> str { page.split("name=\"csrf_token\" value=\"")[1].split("\"")[0].clone() }
+
+test "tokens, when they are on, belong to one browser and one person" {
+    provide { KioskApp } {
+        assert !body_of(see("/", "")).contains("csrf_token")
+        AppState.configure(AppOptions { secret: SECRET, csrf_tokens: true })
+        let ada = new_visitor()
+        let page = browse(mut ada, .Get, "/", "", "")
+        let token = token_on(body_of(page))
+        assert browse(mut ada, .Get, "/", "", "").header("Cache-Control") == .Some("private")
+
+        assert browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea&csrf_token=$token").status == 303
+        assert browse(mut ada, .Post, "/basket", "${FORM_TYPE}X-CSRF-Token: $token\r\n", "item=Tea").status == 303
+        assert browse(mut ada, .Post, "/basket", "${FORM_TYPE}Sec-Fetch-Site: cross-site\r\n", "item=Tea&csrf_token=$token").status == 403
+        assert body_of(browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea")).contains("Not allowed")
+        assert http.call(.Post, "/paid", "", "").status == 200
+
+        let bob = new_visitor()
+        let _ = browse(mut bob, .Get, "/", "", "")
+        let old = browse(mut bob, .Post, "/basket", FORM_TYPE, "item=Tea&csrf_token=$token")
+        assert old.status == 403 && body_of(old).contains("This page is out of date")
+
+        spatter.Auth.sign_in("ada", [])
+        assert browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea&csrf_token=$token").status == 403
+        let fresh = token_on(body_of(browse(mut ada, .Get, "/", "", "")))
+        assert browse(mut ada, .Post, "/basket", FORM_TYPE, "item=Tea&csrf_token=$fresh").status == 303
+    }
+}
+
+test "a missing token is in the log with its route" {
+    let ring = log.Ring.Buffer.new(16)
+    defer log.Ring.Buffer.close(move ring)
+    provide { std.sys.Clock.Fixed, KioskApp, log.Ring(ring) } {
+        AppState.configure(AppOptions { secret: SECRET, csrf_tokens: true })
+        let _ = http.call(.Post, "/basket", FORM_TYPE, "item=Tea")
+        assert ring.drain().any({ e => e.msg.contains("without a token") && "$e".contains("spatter.Kiosk.add") })
+    }
+}
+
+test "strangers go to the sign-in page and back" {
+    provide { KioskApp } {
+        assert see("/orders/7", "").status == 401
+        AppState.configure(AppOptions { sign_in_page: "/sign-in" })
+        let ada = new_visitor()
+        let sent = browse(mut ada, .Get, "/orders/7?tab=2", "", "")
+        assert sent.status == 303 && sent.header("Location") == .Some("/sign-in") && sent.header("Cache-Control") == .Some("no-store")
+        assert see("/orders/x", "").status == 303 && http.call(.Post, "/orders", "", "").header("Set-Cookie") is .None
+        assert browse(mut ada, .Post, "/sign-in/ada", "", "").header("Location") == .Some("/orders/7?tab=2")
+        assert body_of(browse(mut ada, .Get, "/orders/7", "", "")) == "order 7 of ada"
+        assert browse(mut ada, .Post, "/sign-in/ada", "", "").header("Location") == .Some("/")
+        for bad in ["//evil.test", "/\\evil.test", "https://evil.test"] {
+            assert http.call(.Post, "/sign-in/ada", "Cookie: $RETURN_COOKIE=$bad\r\n", "").header("Location") == .Some("/")
+        }
+    }
+}

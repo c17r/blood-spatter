@@ -1,0 +1,112 @@
+/// Compile-time half of `forms.blood`.
+namespace spatter
+
+/// Compile-time deriver for `@derive(spatter.FormFields)`.
+@budget(max_steps: 16000000)
+pub fn spatter.derive_form_fields(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { form_fields_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn kind_of(s: std.meta.Schema, ty: std.meta.Ty, field: str) -> FormKind fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Str => return .Text,
+        .Bool => return .YesNo,
+        .Scalar { kind } => return match kind { .F16 | .F32 | .F64 => .Number, .Bool => .YesNo, _ => .Whole },
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            if choices_of(s, ty) != "" { return .Choice }
+            // Such as a date, which is text in JSON.
+            if info.path.starts_with("std.") && info.generic_path == "" && info.shape is .Struct { .. } { return .Text }
+        },
+        _ => {},
+    }
+    fail std.meta.Refused { field: field.clone(), reason: "a form field holds text, a number, true or false, an enum of plain names, or a list of those" }
+}
+
+/// The smallest and largest number `rule` allows, for a browser to check. Empty when it can't be told.
+priv fn number_range(s: std.meta.Schema, ty: std.meta.Ty, rule: str) -> (str, str) {
+    let whole = s.types[ty.id] is .Scalar { kind } && !(kind is .F16 || kind is .F32 || kind is .F64)
+    let low = if s.types[ty.id] is .Scalar { kind: .U8 | .U16 | .U32 | .U64 } { "0" } else { "" }
+    let high = ""
+    for part in rule.split(" && ") {
+        match bound_of(part) {
+            .Some(.AtLeast(n)) => low = n,
+            .Some(.AtMost(n)) => high = n,
+            .Some(.MoreThan(n)) => if whole { low = next_whole(n, 1) ?? low },
+            .Some(.LessThan(n)) => if whole { high = next_whole(n, -1) ?? high },
+            .None => {},
+        }
+    }
+    (low, high)
+}
+
+priv fn next_whole(text: str, by: i64) -> Option<str> {
+    let n = std.num.parse_i64(text) catch { _ => return .None }
+    if n > 1000000000000000 || n < -1000000000000000 { .None } else { .Some("${n + by}") }
+}
+
+priv fn default_text(d: std.meta.Default) -> str {
+    let .Literal { value } = d else { return "" }
+    match value {
+        .Bool { value: v } => "$v",
+        .Str { value: v } => v.clone(),
+        .U8 { value: v } => "$v", .U16 { value: v } => "$v", .U32 { value: v } => "$v", .U64 { value: v } => "$v",
+        .I8 { value: v } => "$v", .I16 { value: v } => "$v", .I32 { value: v } => "$v", .I64 { value: v } => "$v",
+        .Int { high: 0, low } => "$low",
+        .Float { bits } | .F64 { bits } => "${std.f64.from_bits(bits)}",
+        _ => "",
+    }
+}
+
+priv fn form_fields_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "`spatter.FormFields` goes on a struct" } }
+    if info.type_args.len() > 0 || info.generic_path != "" { fail std.meta.Refused { field: "", reason: "a form can't be a generic type" } }
+    let u = walk_uses(s)?
+    let describe = std.meta.declared_use(s, "spatter.internal.form_field")?
+    let kind_type = std.meta.declared_use(s, "spatter.FormKind")?
+    let b = std.meta.Builder { types: s.types.clone(), pats: [], exprs: [] }
+    let known = s.clone()
+    let target = named(mut b, s.target, [])
+    for i in known.types.len()..b.types.len() { known.types.push(b.types[i].clone()) }
+
+    let all: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.private { fail std.meta.Refused { field: f.name.clone(), reason: "a field of a form can't be private" } }
+        let optional = argument_of(s, f.ty, "std.Option")
+        let plain = optional ?? f.ty
+        let list_of = argument_of(s, plain, "std.Vec")
+        if optional is .Some(_) && list_of is .Some(_) { fail std.meta.Refused { field: f.name.clone(), reason: "use the list without `Option`: nothing chosen is an empty list" } }
+        let value = list_of ?? plain
+        let refined: Option<std.meta.Refined> = if list_of is .Some(_) { .None } else { f.refined.clone() }
+        if refined is .None { if s.types[value.id] is .Named { def, .. } { if std.meta.def_info(s, def).shape is .Refined { refined: r } { refined = .Some(r.clone()) } } }
+        let base = match refined { .Some(r) => r.base, .None => value }
+        let kind = kind_of(s, base, f.name)?
+        let (low, high) = match refined { .Some(r) => number_range(s, base, r.rule), .None => number_range(s, base, "") }
+        let args: Vec<std.meta.Expr> = [
+            std.meta.param(mut b, 0u32),
+            std.meta.str_lit(mut b, f.name),
+            std.meta.enum_unit(mut b, kind_type, match kind { .Text => "Text", .Whole => "Whole", .Number => "Number", .YesNo => "YesNo", .Choice => "Choice" }),
+            std.meta.bool_lit(mut b, list_of is .Some(_)),
+            std.meta.bool_lit(mut b, optional is .Some(_)),
+            std.meta.bool_lit(mut b, !(f.default is .Required)),
+            std.meta.str_lit(mut b, default_text(f.default)),
+            std.meta.str_lit(mut b, choices_of(s, base)),
+            std.meta.str_lit(mut b, low),
+            std.meta.str_lit(mut b, high),
+            std.meta.push_expr(mut b, match refined {
+                .Some(r) => std.meta.ExprNode.Def { target: r.holds, type_args: [] },
+                .None => std.meta.ExprNode.Def { target: u.anything, type_args: [base] },
+            }),
+        ]
+        all.push(call(mut b, describe, [target, base], args))
+    }
+    let described = list(mut b, all)
+    let top = std.meta.param(mut b, 0u32)
+    let at = std.meta.str_lit(mut b, "")
+    let problems = walk(mut b, mut known, u, target, top, at, 0, [])?
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "form_fields", overflow: .Default, body: described },
+        std.meta.ImplFn { name: "form_problems", overflow: .Default, body: problems },
+    ])
+}

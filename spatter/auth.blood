@@ -5,7 +5,7 @@
 ///
 /// Built on blood's own JWT and cookie signing, which are pre-alpha and unaudited.
 ///
-/// Covers [[auth]], [[User]], [[spatter.Auth.Jwt]], [[spatter.Auth.Cookie]],
+/// Covers [[auth]], [[User]], [[SignIn]], [[spatter.Auth.Jwt]], [[spatter.Auth.Cookie]],
 /// [[spatter.Auth.JwtAndCookie]], [[spatter.Auth.Test]].
 namespace spatter
 
@@ -48,6 +48,57 @@ pub fn Auth.sign_in(name: str, roles: Vec<str>) needs { Auth.Cookies } { Auth.Co
 /// Removes the sign-in cookie from the browser that sent this request.
 pub fn Auth.sign_out() needs { Auth.Cookies } { Auth.Cookies.sign_out() }
 
+/// Someone's sign-in with a cookie, in one browser.
+@derive(std.Json, Eq, Show)
+pub struct SignIn {
+    pub name: str,
+    /// What the browser calls itself, in the words of its `User-Agent` header.
+    pub browser: str,
+    /// When it began, such as `2026-12-24T18:30:00Z`.
+    pub since: str,
+    /// When it ends by itself.
+    pub until: str,
+}
+
+/// The list of sign-ins can't be read, for example because the database is down, or there is none.
+@derive(Eq, Show)
+pub struct spatter.Auth.Error { pub message: str }
+
+impl http.Status for spatter.Auth.Error { fn status(e: Self) -> u16 { 500 } }
+
+/// Which sign-ins with a cookie are still good, for apps that want to end them early. `id` is a hash
+/// of what is in the cookie.
+pub service Auth.SignIns {
+    /// Whether there is a list at all. Without one, a cookie is good until it expires.
+    fn kept() -> bool
+    fn add(id: str, name: str, browser: str, seconds: u64) -> () fails { spatter.Auth.Error }
+    fn has(id: str) -> bool fails { spatter.Auth.Error }
+    fn end(id: str) -> () fails { spatter.Auth.Error }
+    fn end_all(name: str) -> u64 fails { spatter.Auth.Error }
+    /// Those of `name`, newest first.
+    fn list(name: str) -> Vec<SignIn> fails { spatter.Auth.Error }
+}
+
+priv fn no_list() -> spatter.Auth.Error { spatter.Auth.Error { message: "the app doesn't say where sign-ins are kept: add spatter.sql.SignIns" } }
+
+/// What an app without a list has, and what every other layer for this wraps. Part of [[spatter.Base]].
+pub layer Auth.SignIns.NotKept: Auth.SignIns {
+    fn kept() -> bool { false }
+    fn add(id: str, name: str, browser: str, seconds: u64) -> () fails { spatter.Auth.Error } { fail no_list() }
+    fn has(id: str) -> bool fails { spatter.Auth.Error } { fail no_list() }
+    fn end(id: str) -> () fails { spatter.Auth.Error } { fail no_list() }
+    fn end_all(name: str) -> u64 fails { spatter.Auth.Error } { fail no_list() }
+    fn list(name: str) -> Vec<SignIn> fails { spatter.Auth.Error } { fail no_list() }
+}
+
+/// Where `name` is signed in with a cookie, newest first. Needs a list, such as `spatter.sql.SignIns`.
+pub fn Auth.sign_ins(name: str) -> Vec<SignIn> needs { Auth.SignIns } fails { spatter.Auth.Error } { Auth.SignIns.list(name)? }
+
+/// Ends every sign-in of `name` with a cookie, and tells how many there were. Do this after a new
+/// password, for example. Tokens from [[Auth.token]] stay good until they expire. Needs a list, such
+/// as `spatter.sql.SignIns`.
+pub fn Auth.sign_out_everywhere(name: str) -> u64 needs { Auth.SignIns } fails { spatter.Auth.Error } { Auth.SignIns.end_all(name)? }
+
 /// Accepts tokens from [[Auth.token]].
 pub bundle spatter.Auth.Jwt = { User.Caller, Auth.Tokens.Signed, ReadToken }
 
@@ -63,13 +114,19 @@ pub bundle spatter.Auth.JwtAndCookie = {
 /// until [[Auth.sign_out]]. Tokens from [[Auth.token]] work too.
 pub bundle spatter.Auth.Test = { User.Caller, Auth.Tokens.Test, Auth.Cookies.Test, ReadTestToken }
 
-/// Shortest `auth.secret` accepted, in bytes: what HS256 asks for.
+/// Shortest `app.secret` accepted, in bytes: what HS256 asks for.
 pub const MIN_SECRET: u64 = 32
+
+/// What is wrong with `app.secret`, which signs `what`, or `""`.
+priv fn secret_problem(o: AppOptions, what: str) -> str {
+    if o.secret == "" { return "app.secret is not set. It signs $what, so it must be a long random text that you keep private" }
+    if o.secret.len() < MIN_SECRET { "app.secret is too short: use at least $MIN_SECRET random characters" } else { "" }
+}
 
 /// What is wrong with the sign-in settings, or `""`.
 priv fn sign_in_problem(o: AppOptions) -> str {
-    if o.secret == "" { return "auth.secret is not set. It signs sign-ins, so it must be a long random text that you keep private" }
-    if o.secret.len() < MIN_SECRET { return "auth.secret is too short: use at least $MIN_SECRET random characters" }
+    let secret = secret_problem(o, "sign-ins")
+    if secret != "" { return secret }
     if o.token_seconds == 0 { return "auth.token_minutes must be at least 1" }
     if o.cookie_seconds == 0 { return "auth.cookie_days must be at least 1" }
     ""
@@ -109,7 +166,7 @@ priv fn read_token(secret: str, token: str, now: i64) -> Option<Caller> {
 
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
-/// Tokens signed with `auth.secret`.
+/// Tokens signed with `app.secret`.
 pub layer Auth.Tokens.Signed: Auth.Tokens needs { AppState, std.sys.Clock } {
     fn issue(name: str, roles: Vec<str>) -> str {
         let o = AppState.options()
@@ -150,39 +207,77 @@ pub layer ReadToken: http.App needs { http.App, AppState, std.sys.Clock } {
 pub const SIGN_IN_COOKIE: str = "spatter_auth"
 
 @derive(std.Json)
-priv struct CookieClaims { pub name: str, pub roles: Vec<str>, pub exp: i64 }
+priv struct CookieClaims { pub name: str, pub roles: Vec<str>, pub exp: i64, pub id: str = "" }
 
-priv fn cookie_line(value: str, max_age: u64, secure: bool) -> str {
-    http.Cookie.format(SIGN_IN_COOKIE, value, http.CookieOptions { secure, max_age: .Some(max_age) }) ?? ""
-}
-
-priv fn read_cookie(secret: str, signed: str, now: i64) -> Option<Caller> {
+priv fn read_cookie(secret: str, signed: str, now: i64) -> Option<CookieClaims> {
     let .Some(payload) = http.Cookie.verify(std.bytes.of_str(secret), signed) else { return .None }
     let claims = std.json.decode<CookieClaims>(payload) catch { std.json.Bad { .. } => return .None }
     if claims.name == "" || now >= claims.exp { return .None }
-    .Some(Caller { name: claims.name.clone(), roles: claims.roles.clone() })
+    .Some(claims)
 }
 
-/// Cookies signed with `auth.secret`. Scripts can't read them, and browsers don't send them along
+/// The notes with the id of the caller's sign-in, with the browser's name, and that the list of
+/// sign-ins didn't work.
+priv const SIGN_IN_NOTE: str = "sign-in"
+priv const BROWSER_NOTE: str = "browser"
+priv const FAILED_NOTE: str = "sign-in failed"
+
+/// Longest `User-Agent` that is kept.
+priv const MAX_BROWSER: u64 = 300
+
+priv fn list_failed(e: spatter.Auth.Error) needs { AppState, std.Log } {
+    std.Log.log(.Error, "spatter", "the list of sign-ins doesn't work", [.Str("error", e.message)])
+    AppState.keep(FAILED_NOTE, "1")
+}
+
+/// Takes the caller's sign-in off the list.
+priv fn end_current() needs { AppState, Auth.SignIns, std.Log } {
+    let id = AppState.kept(SIGN_IN_NOTE) ?? ""
+    if id == "" || !Auth.SignIns.kept() { return }
+    try { Auth.SignIns.end(id)? } catch { e => list_failed(e) }
+    AppState.keep(SIGN_IN_NOTE, "")
+}
+
+/// Cookies signed with `app.secret`. Scripts can't read them, and browsers don't send them along
 /// with requests other sites make, except when someone follows a link.
-pub layer Auth.Cookies.Signed: Auth.Cookies needs { AppState, std.sys.Clock } {
+pub layer Auth.Cookies.Signed: Auth.Cookies needs { AppState, Auth.SignIns, std.Log, std.sys.Clock } {
     fn sign_in(name: str, roles: Vec<str>) -> () {
         let o = AppState.options()
-        let claims = CookieClaims { name: name.clone(), roles: roles.clone(), exp: unix_now() + o.cookie_seconds.to_i64() }
+        let id = AppState.unique()
+        end_current()
+        if Auth.SignIns.kept() {
+            try { Auth.SignIns.add(hash_of(id), name, AppState.kept(BROWSER_NOTE) ?? "", o.cookie_seconds)? } catch { e => { list_failed(e); return } }
+            AppState.keep(SIGN_IN_NOTE, hash_of(id))
+        }
+        let claims = CookieClaims { name: name.clone(), roles: roles.clone(), exp: unix_now() + o.cookie_seconds.to_i64(), id }
         let value = http.Cookie.sign(std.bytes.of_str(o.secret), std.json.encode(claims))
         if value == "" { return }
-        AppState.set_cookie(cookie_line(value, o.cookie_seconds, o.secure_cookies))
+        AppState.set_cookie(cookie_line(SIGN_IN_COOKIE, value, .Some(o.cookie_seconds)))
         AppState.set_caller(.Some(Caller { name: name.clone(), roles: roles.clone() }))
     }
 
     fn sign_out() -> () {
-        AppState.set_cookie(cookie_line("", 0, AppState.options().secure_cookies))
+        end_current()
+        AppState.set_cookie(cookie_line(SIGN_IN_COOKIE, "", .Some(0)))
         AppState.set_caller(.None)
     }
 }
 
+/// Who a sign-in cookie belongs to. Nobody, when it was altered, has expired or was ended.
+priv fn caller_from(signed: str) -> Option<Caller> needs { AppState, Auth.SignIns, std.sys.Clock } fails { spatter.Auth.Error } {
+    let .Some(claims) = read_cookie(AppState.options().secret, signed, unix_now()) else { return .None }
+    if Auth.SignIns.kept() {
+        let id = hash_of(claims.id)
+        if !Auth.SignIns.has(id)? { return .None }
+        AppState.keep(SIGN_IN_NOTE, id)
+    }
+    .Some(Caller { name: claims.name.clone(), roles: claims.roles.clone() })
+}
+
 /// Finds out who sent a request from its cookie, and sends the cookie a handler set.
-pub layer ReadCookie: http.App needs { http.App, AppState, std.sys.Clock } {
+///
+/// While the list of sign-ins can't be read, whoever sends a cookie gets `503`.
+pub layer ReadCookie: http.App needs { http.App, AppState, Auth.SignIns, std.Log, std.sys.Clock } {
     /// Runs before the app takes requests.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         AppState.note("cookie")
@@ -190,17 +285,24 @@ pub layer ReadCookie: http.App needs { http.App, AppState, std.sys.Clock } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        let opened = open_request(req)
         let before = AppState.caller()
+        if Auth.SignIns.kept() {
+            let browser = req.header("User-Agent") ?? ""
+            AppState.keep(BROWSER_NOTE, if browser.len() > MAX_BROWSER { "" } else { browser })
+        }
         if before is .None {
             if http.Cookie.get(req.header("Cookie") ?? "", SIGN_IN_COOKIE) is .Some(signed) {
-                AppState.set_caller(read_cookie(AppState.options().secret, signed, unix_now()))
+                try { AppState.set_caller(caller_from(signed)?) } catch { e => {
+                    list_failed(e)
+                    return close_request(opened, http.Response.status_problem(503))
+                } }
             }
         }
         let res = http.App.handle(mut req)
         AppState.set_caller(before)
-        let cookie = AppState.take_cookie()
-        if cookie == "" { return res }
-        with_missing_header(res.with_added_header("Set-Cookie", cookie), "Cache-Control", "no-store")
+        if AppState.kept(FAILED_NOTE) is .Some(_) { res = http.Response.status_problem(503) }
+        close_request(opened, res)
     }
     ..
 }

@@ -2,7 +2,7 @@
 
 This guide says what you know from [Laravel Rust](https://laravel.com/rust/docs/installation) is called here, and where spatter differs. It was written in December 2026, when Laravel Rust was in beta, so details there may have changed. Coming from Laravel in PHP? There is [a guide for that](coming-from-laravel.md) too.
 
-Both are compiled, typed and deployed as one program. Spatter is much smaller. It does JSON APIs and [pages](pages.md), with nothing like Inertia, workflows, mail, cache or sessions. Forms and sessions are planned for version 2.
+Both are compiled, typed and deployed as one program. Spatter is much smaller. It does JSON APIs and [pages](pages.md), with nothing like Inertia, workflows, mail or cache.
 
 | Laravel Rust | Spatter |
 |---|---|
@@ -26,11 +26,12 @@ Both are compiled, typed and deployed as one program. Spatter is much smaller. I
 | `Throttle::per_minute(60)` | `@spatter.limit(per_minute: 60)` |
 | `#[derive(Section)]` | a struct with `@derive(config.Config)` and `spatter.load` |
 | `APP_ENV` | `SPATTER_ENV` |
-| `APP_KEY` | `AUTH__SECRET` |
+| `APP_KEY` | `APP__SECRET` |
 | `database/migrations/` | `sql.Migration`, run when the app starts |
 | `#[model]` | SQL, with rows as structs |
 | `db::query!("..{id}")` | `sql"..$id"` |
 | Pages with Inertia | functions that return HTML, or files in `templates/`: see [Pages](pages.md) |
+| Forms and CSRF protection | `spatter.Form<..>`, with protection built in: see [Forms and sessions](forms.md) |
 | Queued jobs and the scheduler | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
 | `app.get("/todos").await` in a test | `http.call(.Get, "/todos")` |
 | `/up` | `/health` |

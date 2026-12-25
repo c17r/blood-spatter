@@ -1,0 +1,143 @@
+/// Tests for `forms.blood`.
+namespace spatter
+
+priv type SeatName = str where self.len() >= 1 && self.len() <= 20
+priv type SeatCount = u8 where 1 <= self && self <= 6
+
+@derive(std.Json, Eq, Show)
+priv enum SeatKind { Window, QuietZone }
+
+@derive(std.Json, spatter.FormFields)
+priv struct Booking {
+    pub name: SeatName,
+    pub count: SeatCount,
+    pub fare: f64 = 9.5,
+    pub kind: SeatKind,
+    pub notes: str,
+    pub quiet: bool,
+    pub referrer: Option<str>,
+    pub age: Option<u8>,
+    pub meals: Vec<SeatKind>,
+    @spatter.validation(message: "Pick a coach") pub coach: SeatCount,
+    pub bags: u8 = 2,
+}
+
+@derive(spatter.Pages)
+priv service Bookings {
+    @http.get(path: "/book")
+    fn show() -> html.Html
+
+    @http.post(path: "/book")
+    @http.form(form)
+    fn book(form: spatter.Form<Booking>) -> http.Response
+}
+
+priv fn booking_page(form: spatter.Form<Booking>) -> html.Html {
+    html"""
+    <form method="post">
+    ${form.error("")}
+    ${form.field("name", label: "Your name")}
+    ${form.field("count")}
+    ${form.field("fare")}
+    ${form.field("kind", label: "Seat")}
+    ${form.field("notes", input: "textarea")}
+    ${form.field("quiet")}
+    ${form.field("referrer")}
+    ${form.field("meals")}
+    </form>
+    """
+}
+
+priv layer Bookings.Real: Bookings {
+    fn show() -> html.Html { booking_page(spatter.Form.empty<Booking>()) }
+    fn book(form: spatter.Form<Booking>) -> http.Response {
+        let .Some(b) = form.value else { return spatter.page(booking_page(form), status: 422) }
+        if b.name == "Taken" { return spatter.page(booking_page(form.with_error("name", "That name is taken")), status: 422) }
+        let name: str = b.name
+        spatter.redirect("/book?for=$name")
+    }
+}
+
+priv const GOOD: str = "name=Ada&count=2&kind=Window&notes=&coach=3"
+priv const FORM_TYPE: str = "Content-Type: application/x-www-form-urlencoded\r\n"
+
+priv fn form_errors(body: str) -> Vec<str> { ["$name: $message" for (name, message) in read_fields<Booking>(body).errors] }
+
+test "a form becomes the value of its type" {
+    let form = read_fields<Booking>("name=Ada+L&count=02&fare=7.25&kind=QuietZone&notes=a%0D%0Ab&quiet=on&referrer=&age=36&meals=Window&meals=QuietZone&coach=1&_other=x")
+    let .Some(b) = form.value else { assert false; return }
+    assert b.name == "Ada L" && b.count == 2 && b.fare == 7.25 && b.kind == .QuietZone && b.notes == "a\nb"
+    assert b.quiet && b.referrer is .None && b.age == .Some(36) && b.meals.len() == 2 && b.bags == 2
+    let .Some(few) = read_fields<Booking>(GOOD).value else { assert false; return }
+    assert !few.quiet && few.fare == 9.5 && few.meals.is_empty() && few.notes == "" && few.age is .None
+}
+
+test "every invalid field gets its error" {
+    assert form_errors("name=&count=9&fare=x&kind=Roof&notes=&coach=&age=old&quiet=maybe") == [
+        "name: This is required", "count: This must be between 1 and 6", "fare: This must be a number",
+        "kind: This must be one of Window, QuietZone", "quiet: This must be true or false",
+        "age: This must be a whole number from 0 to 255", "coach: Pick a coach",
+    ]
+    assert form_errors("name=123456789012345678901&count=1.5&kind=Window&notes=&coach=1&meals=Roof") == [
+        "name: This must be 1 to 20 characters", "count: This must be a whole number between 1 and 6",
+        "meals: This must be one of Window, QuietZone",
+    ]
+}
+
+test "a page shows a form, takes it, and sends it back" {
+    provide { Bookings.Real, Bookings.Http.App, spatter.Defaults } {
+        let empty = body_of(see("/book", ""))
+        let expected: Vec<str> = [
+            "<label for=\"field-name\">Your name</label> <input id=\"field-name\" name=\"name\" required maxlength=\"20\" type=\"text\" value=\"\">",
+            "<input id=\"field-count\" name=\"count\" required type=\"number\" min=\"1\" max=\"6\" value=\"\">",
+            "<input id=\"field-fare\" name=\"fare\" type=\"number\" step=\"any\" value=\"9.5\">",
+            "<select id=\"field-kind\" name=\"kind\" required><option value=\"\"></option><option value=\"Window\">Window</option><option value=\"QuietZone\">Quiet zone</option></select>",
+            "<textarea id=\"field-notes\" name=\"notes\"></textarea>",
+            "<input id=\"field-quiet\" name=\"quiet\" type=\"checkbox\" value=\"true\"> <label for=\"field-quiet\">Quiet</label>",
+            "<input id=\"field-referrer\" name=\"referrer\" type=\"text\" value=\"\">",
+            "<select id=\"field-meals\" name=\"meals\" multiple><option value=\"Window\">Window</option>",
+        ]
+        for e in expected { assert empty.contains(e) }
+
+        let ok = http.call(.Post, "/book", FORM_TYPE, GOOD)
+        assert ok.status == 303 && ok.header("Location") == .Some("/book?for=Ada")
+
+        let bad = http.call(.Post, "/book", FORM_TYPE, "name=Ada%22%3E&count=7&notes=%3C/textarea%3E&quiet=on&meals=QuietZone")
+        assert bad.status == 422
+        let page = body_of(bad)
+        assert page.contains("value=\"Ada&quot;&gt;\"") && page.contains("&lt;/textarea&gt;</textarea>")
+        assert page.contains("value=\"7\"><p class=\"error\" id=\"field-count-error\">This must be between 1 and 6</p>")
+        assert page.contains("aria-describedby=\"field-count-error\"")
+        assert page.contains("value=\"true\" checked>") && page.contains("value=\"QuietZone\" selected>")
+
+        let taken = body_of(http.call(.Post, "/book", FORM_TYPE, GOOD.replace("Ada", "Taken")))
+        assert taken.contains("That name is taken") && taken.contains("value=\"Taken\"")
+        assert http.call(.Post, "/book", "Content-Type: application/json\r\n", "{}").status == 415
+        assert http.call(.Post, "/book", FORM_TYPE, "").status == 422
+    }
+}
+
+@derive(std.Json, spatter.FormFields)
+priv struct NewPassword { pub old_password: str, pub pin: str, pub hint: Option<str> }
+
+test "a form for editing starts with what is there" {
+    let booking = read_fields<Booking>("name=Ada&count=2&kind=QuietZone&notes=x&coach=3&quiet=on&age=7&meals=Window&meals=QuietZone").value
+    let .Some(b) = booking else { assert false; return }
+    let form = spatter.Form.of(b)
+    assert form.value is .None && !form.has_errors()
+    assert form.text("name") == "Ada" && form.text("fare") == "9.5" && form.text("quiet") == "true" && form.text("age") == "7"
+    assert form.text("referrer") == "" && form.texts("meals") == ["Window", "QuietZone"]
+}
+
+test "a password never goes back to the browser" {
+    let form = read_fields<NewPassword>("old_password=hunter2&pin=1234").with_error("", "Wrong password")
+    assert form.value is .None && form.error("") == "Wrong password" && form.text("old_password") == ""
+    let page = "${html.Html.as_str(form.field("old_password"))}${html.Html.as_str(form.field("pin", input: "password"))}"
+    assert !page.contains("hunter2") && !page.contains("1234")
+    assert page.contains(">Old password</label>") && page.contains("type=\"password\"")
+}
+
+test "a mistake in the name of a field shows on the page" {
+    let form = spatter.Form.empty<NewPassword>()
+    assert html.Html.as_str(form.field("pim")).contains("this form has no field &quot;pim&quot;. It has: old_password, pin, hint")
+}

@@ -3,14 +3,14 @@
 /// Covers [[spatter.Defaults]], [[RequestLog]], [[SecurityHeaders]], [[ProblemErrors]], [[Health]].
 namespace spatter
 
-/// Request log, security headers, error pages, `/health`, and API docs in development.
+/// Request log, cookies, security headers, error pages, `/health`, and API docs in development.
 ///
 /// Goes last in `provide`, because the last layer listed sees the request first. To leave one out,
-/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestLog, spatter.Base`.
+/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestCookies, spatter.RequestLog, spatter.Base`.
 ///
 /// `spatter.Base` has the silent log underneath, so tests need no host. `spatter.Host` puts a real
 /// one on top of it.
-pub bundle spatter.Defaults = { Docs, Health, ProblemErrors, SecurityHeaders, RequestLog, spatter.Base }
+pub bundle spatter.Defaults = { Docs, Health, ProblemErrors, SecurityHeaders, RequestCookies, RequestLog, spatter.Base }
 
 priv fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "?" }
 
@@ -67,12 +67,18 @@ priv fn is_bare_error(res: http.Response) -> bool {
 /// Shows an [[ErrorPage]] for errors of [[spatter.Pages]], and to browsers that open an unknown
 /// address. Gives other errors that have no body of their own the same RFC 9457 JSON shape as every
 /// other error. An error the app wrote itself is left alone.
-pub layer ProblemErrors: http.App needs { http.App, ErrorPage } {
+///
+/// With `auth.sign_in_page`, strangers go there instead of seeing the error page for `401`.
+pub layer ProblemErrors: http.App needs { http.App, AppState, ErrorPage } {
     fn handle(mut req: http.Request) -> http.Response {
         let unknown = req.match_status == 404 || req.match_status == 405
         let browser = unknown && wants_page(req)
         let res = http.App.handle(mut req)
         let of_page = res.header(PAGE_MARK) is .Some(_)
+        if of_page && res.status == 401 {
+            let page = AppState.options().sign_in_page
+            if page != "" && page != path_of(req) { return to_sign_in(req, page) }
+        }
         if of_page || (browser && is_bare_error(res)) {
             let page = http.Response.html(res.status, ErrorPage.render(res.status))
             page.headers = without_header(res.headers, PAGE_MARK)

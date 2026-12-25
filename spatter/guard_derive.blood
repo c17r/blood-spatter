@@ -1,5 +1,5 @@
 /// Compile-time half of [[auth]] and [[limit]]: the checks [[spatter.Api]] puts in front of the
-/// endpoints that ask for them.
+/// endpoints that ask for them, and the one [[spatter.Pages]] puts in front of what changes something.
 ///
 /// They go into `{T}.Http.handle`, which every route of the service passes, also when another service
 /// mounts it. They run before anything of the request is read, so a stranger learns nothing about
@@ -11,7 +11,7 @@ namespace spatter
 priv struct Demand { priv role: str, priv policy: Option<std.meta.Def> }
 
 /// What stands in front of one operation.
-priv struct Guard { priv op: str, priv demands: Vec<Demand>, priv per_minute: u64 }
+priv struct Guard { priv op: str, priv demands: Vec<Demand>, priv per_minute: u64, priv same_site: bool }
 
 priv fn refuse_op(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
 
@@ -60,11 +60,15 @@ priv fn is_public(attrs: Vec<std.meta.Attr>) -> bool {
 }
 
 /// What each operation asks for, the service's own demands first.
-priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def) -> Vec<Guard> fails { std.meta.Refused } {
+priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def, pages: bool) -> Vec<Guard> fails { std.meta.Refused } {
     let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return [] }
     if limit_of(attrs, limit, "")? > 0 {
         fail std.meta.Refused { field: "", reason: "`@spatter.limit` goes on an endpoint. For the whole app, set `limit.per_minute`" }
     }
+    let exempt = std.meta.declared_use(s, "spatter.from_other_sites")?
+    if attrs.any({ a => a.by.id == exempt.id }) { fail std.meta.Refused { field: "", reason: "`@spatter.from_other_sites` goes on a function" } }
+    let changing: Vec<u64> = []
+    for method in ["http.post", "http.put", "http.patch", "http.delete"] { changing.push(std.meta.declared_use(s, method)?.id) }
     let out: Vec<Guard> = []
     for op in ops {
         let name = op.sig.name
@@ -74,7 +78,12 @@ priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def) -
         let demands: Vec<Demand> = if open { [] } else { demands_of(attrs, auth, "")? }
         for d in move own { demands.push(d) }
         let per_minute = limit_of(op.attrs, limit, name)?
-        if !demands.is_empty() || per_minute > 0 { out.push(Guard { op: name.clone(), demands, per_minute }) }
+        let changes = op.attrs.any({ a => changing.contains(a.by.id) })
+        let exempted = op.attrs.any({ a => a.by.id == exempt.id })
+        if exempted && !pages { fail refuse_op(name, "`@spatter.from_other_sites` is for `spatter.Pages`: an API doesn't check which site a request comes from") }
+        if exempted && !changes { fail refuse_op(name, "only what changes something is checked, so `@spatter.from_other_sites` goes with `@http.post`, `put`, `patch` or `delete`") }
+        let same_site = pages && changes && !exempted
+        if !demands.is_empty() || per_minute > 0 || same_site { out.push(Guard { op: name.clone(), demands, per_minute, same_site }) }
     }
     out
 }
@@ -116,9 +125,9 @@ priv fn route_roots(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>) -> Vec<u6
 }
 
 /// Puts the checks into the API in `plan`. Leaves an API without any as it is.
-priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
-    let guards = guards_of(s, std.meta.declared_use(s, "spatter.auth")?, std.meta.declared_use(s, "spatter.limit")?)?
+    let guards = guards_of(s, std.meta.declared_use(s, "spatter.auth")?, std.meta.declared_use(s, "spatter.limit")?, pages)?
     if guards.is_empty() { return plan.clone() }
 
     let option = std.meta.declared_use(s, "std.Option")?
@@ -130,6 +139,7 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.
     let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
     let asks_user = false
     let asks_limits = false
+    let asks_site = false
     let guarded: Vec<u64> = []
 
     for g in guards {
@@ -166,12 +176,21 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.
             let check = call(mut b, over_limit, [], [req, endpoint, per_minute])
             go = unless_refused(mut b, option, check, go)
         }
+        if g.same_site {
+            asks_site = true
+            let r = std.meta.param(mut b, 0u32)
+            let req = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: "req", base: r })
+            let endpoint = std.meta.str_lit(mut b, "$service.${g.op}")
+            let check = call(mut b, std.meta.declared_use(s, "spatter.internal.other_site")?, [], [req, endpoint])
+            go = unless_refused(mut b, option, check, go)
+        }
         b.exprs[at] = b.exprs[go.id].clone()
     }
 
     let more: Vec<std.meta.Ty> = []
     if asks_user { more.push(named(mut b, std.meta.declared_use(s, "spatter.User")?, [])) }
     if asks_limits { more.push(named(mut b, std.meta.declared_use(s, "spatter.Limits")?, [])) }
+    if asks_site { more.push(named(mut b, std.meta.declared_use(s, "spatter.Csrf")?, [])) }
     let handle = "${std.meta.def_info(s, s.target).name}.Http.handle"
     let out: Vec<std.meta.Item> = []
     for item in items {

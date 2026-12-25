@@ -225,7 +225,7 @@ test "a token is not a cookie and a cookie not a token" {
 }
 
 test "a missing or short secret is refused" {
-    assert sign_in_problem(options("")).contains("auth.secret is not set")
+    assert sign_in_problem(options("")).contains("app.secret is not set")
     assert sign_in_problem(options("hunter2")).contains("too short") && !sign_in_problem(options("hunter2")).contains("hunter2")
     assert sign_in_problem(options(SECRET)) == ""
 }

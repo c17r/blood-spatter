@@ -110,6 +110,14 @@ priv enum Ending { Stopped, Failed { error: std.sys.IoError }, Conflict { error:
 /// How [[serve]] runs background jobs. With 0 workers it doesn't.
 priv struct JobOptions { priv workers: u64 = 0, priv shutdown_ms: u64 = 0 }
 
+/// What thread `i` does: the first `workers` answer requests, one looks after the jobs, and the others
+/// run them.
+priv fn take_part(i: u64, workers: u64, h: Handover, jobs: JobRoom) needs {
+    http.App, AppState, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.tasks.Tasks
+} {
+    if i < workers { work(h) } else if i == workers { look_after(jobs) } else { work_jobs(jobs) }
+}
+
 /// Serves the app on `server` with `workers` workers, until `signals` has one. `room` is the most
 /// connections it accepts. Background jobs run next to that, on threads of their own.
 priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, room: u64, workers: u64, jobs: JobOptions) needs {
@@ -120,11 +128,9 @@ priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, roo
     let jobs_here = open_room(spatter.Jobs.Handlers.kinds())
     let ending = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..workers { tasks.push_linear(fork { work(h) }) }
-        if jobs.workers > 0 {
-            tasks.push_linear(fork { look_after(jobs_here) })
-            for _ in 0..jobs.workers { tasks.push_linear(fork { work_jobs(jobs_here) }) }
-        }
+        let count = if jobs.workers > 0 { workers + 1 + jobs.workers } else { workers }
+        // One `fork` for all of them: Blood 0.0.23 can't build several in an app with many layers.
+        for i in 0..count { tasks.push_linear(fork { take_part(i, workers, h, jobs_here) }) }
         // Kept until the workers are done, or the scope would wait for them forever.
         let ending = try {
             connect(h, room, move server, signals)?

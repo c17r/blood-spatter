@@ -152,6 +152,8 @@ namespace spatter
         spatter.auth,
         spatter.limit,
         spatter.docs,
+        spatter.from_other_sites,
+        spatter.Csrf,
         spatter.internal.asks_description,
         spatter.internal.choices,
         spatter.internal.describe,
@@ -165,6 +167,7 @@ namespace spatter
         spatter.internal.ruled,
         spatter.internal.status_of,
         spatter.internal.with_details,
+        spatter.internal.other_site,
         spatter.internal.over_limit,
         spatter.internal.unauthorized,
         std.Option,
@@ -188,6 +191,7 @@ namespace spatter
         spatter.internal.page_response,
         spatter.internal.page_with,
         spatter.internal.path,
+        spatter.internal.read_form,
         spatter.internal.register_endpoint,
         spatter.internal.refuse,
     ],
@@ -227,23 +231,27 @@ priv fn error_words(status: u16) -> (str, str) {
 pub layer ErrorPage.Plain: ErrorPage {
     fn render(status: u16) -> html.Html {
         let (title, text) = error_words(status)
-        html"""
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>$title</title>
-        <style>
-        :root { color-scheme: light dark; }
-        body { font: 1.1rem/1.5 system-ui, sans-serif; max-width: 32rem; margin: 20vh auto 0; padding: 0 1.5rem; }
-        h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
-        </style>
-        </head>
-        <body><h1>$title</h1><p>$text</p></body>
-        </html>
-        """
+        plain_page(title, text)
     }
+}
+
+priv fn plain_page(title: str, text: str) -> html.Html {
+    html"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$title</title>
+    <style>
+    :root { color-scheme: light dark; }
+    body { font: 1.1rem/1.5 system-ui, sans-serif; max-width: 32rem; margin: 20vh auto 0; padding: 0 1.5rem; }
+    h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+    </style>
+    </head>
+    <body><h1>$title</h1><p>$text</p></body>
+    </html>
+    """
 }
 
 /// Marks an error of a page on its way to [[ProblemErrors]].

@@ -227,8 +227,9 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | Error pages | People get a page that says what is wrong, which the app can replace. APIs keep answering JSON |
 | Static files | From `public/`, of any size, cached by browsers. No bundling of CSS or JavaScript |
 | Forms | The same rules as JSON. An invalid form comes back with what was typed, except passwords, and a message beside each field |
-| CSRF protection | On by default for forms. APIs that use tokens aren't affected |
+| CSRF protection | On by default for pages, without anything to add to a form. Tokens on top are a setting. [Details](#forms-and-sessions) |
 | Sessions | For temporary data, in the database or in memory. Sign-in stays separate, in its own cookie |
+| Sign-in page | Strangers who open a protected page go to it, and back afterwards |
 | One-time messages | "Saved!" after a redirect, in a small signed cookie. They don't need sessions |
 | Ending sign-ins | An option: the app keeps a list of sign-ins, so one can be ended early, or all of someone's |
 | Uploads | A size limit and allowed types per endpoint. Files go to a folder, under random names |
@@ -285,6 +286,41 @@ An app without jobs gets no table, no threads and no database dependency. The st
 
 Not included: priorities, named queues, chains of jobs, a dashboard, and a separate program that runs jobs.
 
+### Forms and sessions
+
+```blood
+@http.get(path: "/new")
+fn new_todo() -> html.Html
+
+@http.post(path: "/new")
+@http.form(form)
+fn add(form: spatter.Form<NewTodo>) -> http.Response
+
+fn new_todo() -> html.Html { Views.new_todo(spatter.Form.empty<NewTodo>()) }
+
+fn add(form: spatter.Form<NewTodo>) -> http.Response {
+    let .Some(todo) = form.value else { return spatter.page(Views.new_todo(form), status: 422) }
+    ..
+    spatter.redirect("/")
+}
+```
+
+| Topic | What happens |
+|---|---|
+| Rules | The same types as for JSON, with one more derive: `@derive(std.Json, spatter.FormFields)`. Without it, an empty form couldn't know its choices, checkboxes and lengths. An invalid form has no `value`, and an error for every invalid field |
+| Own errors | `form.with_error("name", "That name is taken")` |
+| Editing | `spatter.Form.of(todo)` starts with the values of `todo` |
+| Fields | `form.field("title", label: "Title")` writes a label, the input, what was typed and the error, and lets the browser check what it can. It adds no styling. `form.text("title")` and `form.error("title")` are for HTML of your own. Passwords are never put back |
+| CSRF | Browsers say whether a request comes from the site itself. Spatter refuses the others with `403`, for everything in `spatter.Pages` that changes something. A few browsers from before 2020 don't say, and are let through. `@spatter.from_other_sites` exempts a route |
+| CSRF tokens | Off unless `csrf.tokens = true`, and then needed as well. `spatter.csrf_token()` puts one in a form, and writes nothing while they are off. Scripts send it as `X-CSRF-Token`. A request without one gets `403`, and the log says which route |
+| Sessions | `spatter.Session.set("cart", cart)` and `spatter.Session.get<Cart>("cart")`, kept by `spatter.sql.Sessions` or `spatter.Session.Memory`. There is no cookie until something is stored. A session ends after `session.idle_minutes` without use, 120 unless set |
+| One-time messages | `spatter.Message.set("Saved!")` before a redirect, `spatter.Message.take()` on the next page |
+| Sign-in page | `auth.sign_in_page = "/sign-in"` sends strangers there from a protected page. `spatter.redirect_back("/")` returns them, only within the site. APIs keep answering `401` |
+| Ending sign-ins | With `spatter.sql.SignIns`, `spatter.Auth.sign_ins("ada")` lists the cookie sign-ins of a person, and `spatter.Auth.sign_out_everywhere("ada")` ends them. It costs a query per signed-in request. Tokens aren't covered |
+| The secret | `app.secret` signs sign-ins and tokens in forms. It was called `auth.secret`. One-time messages use it too, and otherwise a random key that is new every time the app starts |
+
+Not included: forms with data inside data, and file uploads, which come next.
+
 ### Not in version 2
 
 Sign-in with Google, Microsoft and GitHub, sending e-mail, translations and an admin panel.
@@ -319,7 +355,7 @@ Not planned: a Blazor-style UI.
 3. **Validation reports every invalid field at once**, with readable messages generated from the rules. `@spatter.validation(message: "..")` replaces the message of one field. Blood alone stops at the first.
 4. **Protection is part of `spatter.Api` and `spatter.Pages`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.Http.App`.
 5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
-6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `auth.secret`.
+6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `app.secret`, or with `spatter.sql.SignIns`.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
 8. **Docs are on in development only.** `docs.enabled = true` turns them on elsewhere, for anyone. `@spatter.docs(hidden: true)` leaves out an endpoint.
 9. **Two starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. PostgreSQL is explained in a guide.

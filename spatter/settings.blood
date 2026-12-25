@@ -40,15 +40,25 @@ pub struct Settings {
     /// `auto` (colored on a terminal), `text` or `json`.
     @config.Config(key: "log.format")
     pub log_format: str = "auto",
-    /// Signs tokens and cookies. A long random text that only the app knows.
-    @config.Config(key: "auth.secret")
-    pub auth_secret: std.Redacted<str> = std.Redacted.new<str>(""),
+    /// Signs sign-ins and what forms send. A long random text that only the app knows.
+    @config.Config(key: "app.secret")
+    pub app_secret: std.Redacted<str> = std.Redacted.new<str>(""),
     /// How long a token from [[Auth.token]] is accepted.
     @config.Config(key: "auth.token_minutes")
     pub token_minutes: u64 = 60,
     /// How long a sign-in with [[Auth.sign_in]] lasts.
     @config.Config(key: "auth.cookie_days")
     pub cookie_days: u64 = 14,
+    /// The address strangers are sent to from a page they have to sign in for. Without one they see
+    /// an error page.
+    @config.Config(key: "auth.sign_in_page")
+    pub sign_in_page: str = "",
+    /// Whether forms need a token from [[csrf_token]], besides what browsers say about a request.
+    @config.Config(key: "csrf.tokens")
+    pub csrf_tokens: bool = false,
+    /// How long a session lasts without being used.
+    @config.Config(key: "session.idle_minutes")
+    pub session_minutes: u64 = 120,
     /// Whether pages in `cors.origins` may send the sign-in cookie.
     @config.Config(key: "cors.credentials")
     pub cors_credentials: bool = false,

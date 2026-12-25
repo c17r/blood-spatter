@@ -25,6 +25,11 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | Options pattern | a struct with `@derive(config.Config)` and `spatter.load` |
 | User secrets | `.env` |
 | Razor Pages, `_Layout.cshtml` | a service with `@derive(spatter.Pages)`, and a function: see [Pages](pages.md) |
+| `[BindProperty]`, `ModelState`, tag helpers | `spatter.Form<..>` and `form.field(..)`: see [Forms and sessions](forms.md) |
+| Antiforgery | built in. Tokens are optional: `csrf.tokens` |
+| `HttpContext.Session` | `spatter.Session` |
+| `TempData` | `spatter.Message` |
+| `LoginPath` | `auth.sign_in_page` |
 | `wwwroot`, `asp-append-version` | `public`, `spatter.asset(..)` |
 | `UseExceptionHandler("/Error")` | a layer for `spatter.ErrorPage` |
 | `BackgroundService`, Hangfire | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
@@ -116,4 +121,4 @@ There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for 
 
 ### Pages are functions
 
-[Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. Forms, sessions and SignalR-style connections are planned.
+[Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. [Forms](forms.md) have the same rules as JSON bodies. SignalR-style connections are planned.

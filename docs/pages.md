@@ -2,7 +2,7 @@
 
 Pages are what people see in a browser. You write them in Blood, and spatter sends them as HTML.
 
-This guide adds pages to an app made with `spatter new my-list`. Pages show things for now: forms come in a later version.
+This guide adds pages to an app made with `spatter new my-list`. To let people send something, go on with [Forms and sessions](forms.md).
 
 ## Write a page
 
@@ -132,7 +132,7 @@ fn home() -> html.Html fails { DatabaseFailed } { Views.layout("Things to do", V
 |---|---|
 | `html.Html` | A page |
 | `http.With<html.Html>` | A page with a status or headers of its own |
-| `http.Response` | Anything else, such as a redirect: `http.Response.status(303).with_header("Location", "/")` |
+| `http.Response` | Anything else: `spatter.redirect("/")`, or `spatter.page(html, status: 422)` for a page with a status |
 
 `@spatter.auth`, `@spatter.limit` and `prefix:` work as in an API. Pages aren't in `/docs`.
 

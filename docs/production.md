@@ -8,7 +8,7 @@
 - Leave `SPATTER_ENV` unset, or set it to `production`. In development mode, the API docs are public and cookies work without HTTPS.
 - Put a proxy in front for HTTPS.
 - Run the app under something that restarts it.
-- Set `AUTH__SECRET` if the app has accounts, and use a different one than on your own machine.
+- Set `APP__SECRET` if the app has accounts, uses `csrf.tokens`, or runs in several copies that show [messages](forms.md#messages), and use a different one than on your own machine.
 - Tell spatter which header your proxy puts the caller's address in, if you use rate limits.
 - Back up the database.
 
@@ -32,7 +32,7 @@ docker run -d --restart always -p 127.0.0.1:8080:8080 -v my-shop-data:/data --en
 - `--restart always` starts the app again when it ends.
 - `127.0.0.1:` in front of the port keeps others from going around your proxy.
 - The database is in `/data`. Without the volume (`-v`), you lose it with the container.
-- `.env.production` is a file of yours with settings for this server, such as `AUTH__SECRET=..`. Git and Docker leave out every file whose name starts with `.env`.
+- `.env.production` is a file of yours with settings for this server, such as `APP__SECRET=..`. Git and Docker leave out every file whose name starts with `.env`.
 
 ## Without Docker
 
@@ -128,4 +128,6 @@ The app logs to stderr, one line per request. Set `LOG__FORMAT=json` if a progra
 
 ## Changing the secret
 
-A new `AUTH__SECRET` signs everyone out, at once. That is also the only way to end a sign-in that was stolen before it expires.
+A new `APP__SECRET` signs everyone out, at once. Without a [list of sign-ins](forms.md#end-sign-ins-early), that is also the only way to end one that was stolen.
+
+Forms that are open at that moment have to be reloaded if `csrf.tokens` is on. Sessions go on.

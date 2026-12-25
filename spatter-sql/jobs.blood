@@ -85,19 +85,22 @@ priv fn clock() -> sql.Query needs { sql.Db } {
     else { sql"CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)" }
 }
 
-/// Makes the tables that aren't there. Copies of the app that start together do this one at a time,
-/// because PostgreSQL lets `IF NOT EXISTS` fail when another connection makes the same table.
 priv fn make_tables() -> bool needs { sql.Db } fails { sql.Error } {
     let postgres = sql.Db.dialect() == .Postgres
     let (id, big) = if postgres { ("BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", "BIGINT") } else { ("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER") }
-    let steps: Vec<str> = [
+    run_steps([
         "CREATE TABLE IF NOT EXISTS spatter_jobs(id $id, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, tries $big NOT NULL, run_at $big NOT NULL, error TEXT NOT NULL, queued_at $big NOT NULL, ended_at $big NOT NULL)",
         "CREATE INDEX IF NOT EXISTS spatter_jobs_next ON spatter_jobs(state, run_at)",
         "CREATE TABLE IF NOT EXISTS spatter_schedules(name TEXT PRIMARY KEY, cron TEXT NOT NULL, due $big NOT NULL)",
-    ]
+    ])?
+}
+
+/// Runs `steps`, which make tables that aren't there. Copies of the app that start together do this one
+/// at a time, because PostgreSQL lets `IF NOT EXISTS` fail when another connection makes the same table.
+priv fn run_steps(steps: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ tx =>
         // The number only has to differ from what the app itself locks. It is "spatter" in ASCII.
-        if postgres { let _ = sql.Db.run(.In(tx.id()), .Query, "SELECT CAST(pg_advisory_xact_lock(32493186189649266) AS TEXT)", [], 0)? }
+        if sql.Db.dialect() == .Postgres { let _ = sql.Db.run(.In(tx.id()), .Query, "SELECT CAST(pg_advisory_xact_lock(32493186189649266) AS TEXT)", [], 0)? }
         for step in steps { let _ = sql.Db.run(.In(tx.id()), .Exec, step, [], 0)? }
     })?
     true

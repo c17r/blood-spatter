@@ -71,7 +71,7 @@ priv fn app_files(name: str, auth: bool, secret: str) -> Vec<File> {
         let text = f.text.replace("starter_app", package).replace("starter_plain", package).replace("starter_auth", package)
         out.push(File { path: f.path.clone(), text })
     }
-    if auth { out.push(File { path: ".env", text: "AUTH__SECRET=$secret\n" }) }
+    if auth { out.push(File { path: ".env", text: "APP__SECRET=$secret\n" }) }
     out
 }
 
