@@ -84,7 +84,7 @@ priv fn answers_with(workers: u64, size: u64, ms: u64) -> Vec<str> needs {
 test "requests are handled together, and each keeps its own caller" {
     provide {
         std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
-        Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
+        Meeting.Counted, Crowd.Real, Crowd.Http.App, spatter.Auth.Test, spatter.Defaults
     } {
         let answers = answers_with(3, 3, 5000)?
         for i in 0..3 {
@@ -99,7 +99,7 @@ test "requests are handled together, and each keeps its own caller" {
 test "with one worker, requests wait for each other" {
     provide {
         std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
-        Meeting.Counted, Crowd.Real, Crowd.App, spatter.Auth.Test, spatter.Defaults
+        Meeting.Counted, Crowd.Real, Crowd.Http.App, spatter.Auth.Test, spatter.Defaults
     } {
         // The first to arrive would wait for a second one until it gives up.
         let answers = answers_with(1, 2, 100)?

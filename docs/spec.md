@@ -74,21 +74,21 @@ pub layer Todos.Memory: Todos {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Defaults } {
+    provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Defaults } {
         spatter.run()?
     }
 }
 
 test "a new todo can be read back" {
-    provide { Todos.Memory, Todos.App, spatter.Defaults, http.Call.Loopback } {
-        let api = Todos.Client { base: "http://local" }
+    provide { Todos.Memory, Todos.Http.App, spatter.Defaults, http.Call.Loopback } {
+        let api = Todos.Http.Client { base: "http://local" }
         let made = api.add(NewTodo { title: Title("milk"), priority: 2 })?
         assert api.get(made.id)? == made
     }
 }
 
 test "an invalid todo is refused" {
-    provide { Todos.Memory, Todos.App, spatter.Defaults } {
+    provide { Todos.Memory, Todos.Http.App, spatter.Defaults } {
         let bad = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "", "priority": 9}"#)
         assert bad.status == 422
         let body = std.bytes.to_str(bad.body.as_bytes()) ?? ""
@@ -149,13 +149,13 @@ pub service Todos {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Auth.Jwt, spatter.Defaults } {
+    provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Auth.Jwt, spatter.Defaults } {
         spatter.run()?
     }
 }
 
 test "only admins can remove a todo" {
-    provide { Todos.Memory, Todos.App, spatter.Auth.Test, spatter.Defaults } {
+    provide { Todos.Memory, Todos.Http.App, spatter.Auth.Test, spatter.Defaults } {
         assert http.call(.Delete, "/todos/1").status == 401
 
         spatter.Auth.sign_in("ada", ["member"])
@@ -218,7 +218,7 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 
 ## Version 2: sites
 
-Needs the first Blood release with the `html` package, which came after 0.0.22. Spatter follows the names in that release, such as `Todos.Http.App` for `Todos.App`.
+Uses Blood's `html` package, which is new in 0.0.23.
 
 | Feature | What you get |
 |---|---|
@@ -302,10 +302,10 @@ Not planned: a Blazor-style UI.
 - **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
 - **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The [production guide](production.md) shows how to run it under something that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
-- **Upgrades will break things.** Each Spatter release targets one Blood release, starting with 0.0.22. Blood's `dev` branch has already renamed `Todos.App` to `Todos.Http.App`.
-- **Rules can't be used everywhere yet.** Blood 0.0.22 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
+- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.23. That release renamed `Todos.App` to `Todos.Http.App`, for example, and refuses projects made for an older Blood.
+- **Rules can't be used everywhere yet.** Blood 0.0.23 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
-- **Docs can't describe fields.** Blood 0.0.22 doesn't pass on the comments of types and fields, only those of services and endpoints.
+- **Docs don't describe fields yet.** They show the comments of services and endpoints, but not those of types and fields.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **Only `spatter.Api` endpoints run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
 - **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
@@ -316,7 +316,7 @@ Not planned: a Blazor-style UI.
 1. **Endpoints are open by default**, as in ASP.NET. Sign-in is something an app adds.
 2. **Middleware runs in Blood's order.** The last layer listed sees the request first. ASP.NET is the reverse, so the "Coming from ASP.NET" guide covers it.
 3. **Validation reports every invalid field at once**, with readable messages generated from the rules. `@spatter.validation(message: "..")` replaces the message of one field. Blood alone stops at the first.
-4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.App`.
+4. **One derive, `spatter.Api`.** An earlier draft had a separate `spatter.Guard`. Forgetting it left a protected endpoint open with no warning, so the checks now live inside `Todos.Http.App`.
 5. **`main` provides `spatter.Host` instead of `std.sys.Host`.** It is the same thing plus a log on stderr. Tests don't provide it, so they need no clock or terminal.
 6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `auth.secret`.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
@@ -327,14 +327,14 @@ Not planned: a Blazor-style UI.
 
 ## What has been checked
 
-On Blood 0.0.22, on macOS (Apple silicon) and Linux (Debian 13, arm64):
+On Blood 0.0.23, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 
 - all tests of the framework, the command, the example and both starters
 - `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
-- the `Dockerfile` of a new app, with data that outlives the container
+- the `Dockerfile` of a new app
 - background jobs, with SQLite and PostgreSQL 18, through crashes, restarts and with up to four copies of the app
 
-On macOS only: the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
+On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
 
 **Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. Blood gives spatter no way to notice this, so the README warns about it.
 

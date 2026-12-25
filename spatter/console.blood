@@ -58,8 +58,15 @@ priv fn innermost(open: Vec<OpenSpan>, job: u64) -> Option<std.log.SpanContext> 
 
 @overflow(wrap)
 priv fn next_id(seed: u64) -> u64 {
-    let id = std.rand.splitmix_mix(seed + std.sync.next_unique_id() * std.rand.SPLITMIX_GAMMA)
-    if id == 0 { 1 } else { id }
+    std.rand.splitmix_mix(seed + std.sync.next_unique_id() * std.rand.SPLITMIX_GAMMA)
+}
+
+// Zero isn't an ID, so these try again when they get it.
+priv fn new_trace_id(seed: u64) -> std.log.TraceId {
+    loop { if std.log.TraceId.from_u64s(next_id(seed), next_id(seed)) is .Some(id) { return id } }
+}
+priv fn new_span_id(seed: u64) -> std.log.SpanId {
+    loop { if std.log.SpanId.from_u64(next_id(seed)) is .Some(id) { return id } }
 }
 
 /// Text lines show the trace ID as `request`, so the `X-Request-Id` of a response can be searched for.
@@ -114,9 +121,9 @@ pub layer Console: std.Log, ConsoleControl needs { std.Log, std.sys.Stdio, std.s
             let outer: Option<std.log.SpanContext> = match parent { .Some(p) => .Some(p), .None => innermost(s.open, job) }
             let trace_id = match outer {
                 .Some(o) => o.trace_id,
-                .None => std.log.TraceId.from_u64s(next_id(s.seed), next_id(s.seed)),
+                .None => new_trace_id(s.seed),
             }
-            let made = std.log.SpanContext { trace_id, span_id: std.log.SpanId.from_u64(next_id(s.seed)), flags: 1 }
+            let made = std.log.SpanContext { trace_id, span_id: new_span_id(s.seed), flags: 1 }
             s.open.push(OpenSpan { job, ctx: made })
             made
         })

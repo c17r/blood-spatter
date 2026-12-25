@@ -15,7 +15,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Err
         // The last layer listed sees a request first.
         provide {
             spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
-            Users.Database, Todos.Database, Api.Live, Api.App,
+            Users.Database, Todos.Database, Api.Live, Api.Http.App,
             spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
         } {
             sql.migrate(migrations())?

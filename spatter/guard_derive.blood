@@ -1,9 +1,9 @@
 /// Compile-time half of [[auth]] and [[limit]]: the checks [[spatter.Api]] puts in front of the
 /// endpoints that ask for them.
 ///
-/// They go into `{T}.handle`, which every route of the service passes, also when another service
+/// They go into `{T}.Http.handle`, which every route of the service passes, also when another service
 /// mounts it. They run before anything of the request is read, so a stranger learns nothing about
-/// what an endpoint expects. `{T}.handle` and `{T}.App` then need [[User]] and [[Limits]], so an
+/// what an endpoint expects. `{T}.Http.handle` and `{T}.Http.App` then need [[User]] and [[Limits]], so an
 /// app that provides neither doesn't compile.
 namespace spatter
 
@@ -94,7 +94,7 @@ priv fn unless_refused(mut b: std.meta.Builder, option: std.meta.Def, check: std
     std.meta.push_expr(mut b, std.meta.ExprNode.Match { scrutinee: check, arms: [refused, allowed] })
 }
 
-/// The expressions of `{T}.handle` that answer one route each: the arms of its `match` and the
+/// The expressions of `{T}.Http.handle` that answer one route each: the arms of its `match` and the
 /// branches of its `if`s, by id.
 priv fn route_roots(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>) -> Vec<u64> fails { std.meta.Refused } {
     let match_offset = std.meta.declared_use(s, "http.internal.match_offset")?
@@ -172,7 +172,7 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.
     let more: Vec<std.meta.Ty> = []
     if asks_user { more.push(named(mut b, std.meta.declared_use(s, "spatter.User")?, [])) }
     if asks_limits { more.push(named(mut b, std.meta.declared_use(s, "spatter.Limits")?, [])) }
-    let handle = "${std.meta.def_info(s, s.target).name}.handle"
+    let handle = "${std.meta.def_info(s, s.target).name}.Http.handle"
     let out: Vec<std.meta.Item> = []
     for item in items {
         match item {

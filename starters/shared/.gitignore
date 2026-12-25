@@ -1,4 +1,5 @@
 .blood/
+.spatter/
 /starter_app
 *.db
 *.db-*

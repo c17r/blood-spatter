@@ -52,7 +52,7 @@ pub layer Todos.Memory: Todos {
 }
 ```
 
-The service is like an interface, and the layer like a class that implements it. From the service, spatter makes `Todos.App`, which answers requests, and `Todos.Client`, a typed client for tests and other programs.
+The service is like an interface, and the layer like a class that implements it. From the service, spatter makes `Todos.Http.App`, which answers requests, and `Todos.Http.Client`, a typed client for tests and other programs.
 
 An endpoint can only answer with what it declares. `fails { std.NotFound }` is why it can be a `404`, and why the API docs say so.
 
@@ -64,7 +64,7 @@ In ASP.NET, the first `app.Use..` sees the request first. Here **the last layer 
 
 ```blood
 provide {
-    spatter.Host, Todos.Memory, Todos.App,          // the app
+    spatter.Host, Todos.Memory, Todos.Http.App,          // the app
     spatter.RateLimit, spatter.Auth.Cookie,         // seen third, second
     spatter.Defaults                                // seen first
 } { .. }

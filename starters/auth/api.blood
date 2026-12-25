@@ -4,13 +4,13 @@ namespace starter_auth
 @derive(spatter.Api)
 pub service Api {
     @http.mount(path: "/users")
-    fn users(mut r: http.At<Users.Routes>) -> http.Response
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response
 
     @http.mount(path: "/todos")
-    fn todos(mut r: http.At<Todos.Routes>) -> http.Response
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response
 }
 
 pub layer Api.Live: Api needs { Users, Todos, spatter.User, spatter.Limits } {
-    fn users(mut r: http.At<Users.Routes>) -> http.Response { Users.handle(mut r) }
-    fn todos(mut r: http.At<Todos.Routes>) -> http.Response { Todos.handle(mut r) }
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response { Users.Http.handle(mut r) }
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response { Todos.Http.handle(mut r) }
 }

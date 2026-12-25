@@ -115,7 +115,7 @@ SQLite is enough for one server. If you run several, or other programs use the d
    defer pool.close()
    provide {
        spatter.Host, sql.pg.Pooled(pool),
-       Todos.Database, Todos.App, spatter.Defaults
+       Todos.Database, Todos.Http.App, spatter.Defaults
    } { .. }
    ```
 
@@ -138,7 +138,7 @@ SQLite is enough for one server. If you run several, or other programs use the d
        provide { std.sys.Host } {
            let pool = sql.pg.Pool.open_url("postgres://postgres:pw@127.0.0.1:5432/shop_test")?
            defer pool.close()
-           provide { sql.pg.Pooled(pool), Todos.Database, Todos.App, spatter.Defaults, http.Call.Loopback } {
+           provide { sql.pg.Pooled(pool), Todos.Database, Todos.Http.App, spatter.Defaults, http.Call.Loopback } {
                sql.migrate(migrations())?
                let _ = sql"TRUNCATE todos RESTART IDENTITY".exec()?
                ..

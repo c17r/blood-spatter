@@ -108,7 +108,7 @@ In Laravel, the first middleware you list sees the request first. Here **the las
 ```blood
 provide {
     spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
-    Todos.Database, Todos.App,
+    Todos.Database, Todos.Http.App,
     spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
 } { .. }
 ```

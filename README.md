@@ -3,7 +3,7 @@
 A web framework for [Blood](https://blood-lang.org), inspired by ASP.NET.
 
 > [!WARNING]
-> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.22 on macOS and Linux.
+> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.23 on macOS and Linux.
 
 ```sh
 spatter new my-shop --auth    # a todo API with accounts, a database and tests

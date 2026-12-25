@@ -54,7 +54,7 @@ priv struct Branch { pub label: ShortText, pub children: Vec<Branch> }
 priv struct Tags { pub tags: Vec<str>, pub sizes: Vec<Size>, pub counts: Vec<u8>, pub pairs: Vec<Vec<i32>> }
 
 @derive(spatter.Api)
-@http.api(prefix: "/v1")
+@http.Api(prefix: "/v1")
 priv service Desk {
     @http.post(path: "/orders")
     @http.body(order)
@@ -102,15 +102,15 @@ priv layer Drawer.Fake: Drawer { fn strict(strict: Strict) -> str { "strict" } }
 @derive(spatter.Api)
 priv service Office {
     @http.mount(path: "/desks/{id}")
-    fn desk(id: u64, mut r: http.At<Drawer.Routes>) -> http.Response
+    fn desk(id: u64, mut r: http.At<Drawer.Http.Routes>) -> http.Response
 }
 
 priv layer Office.Fake: Office needs { Drawer } {
-    fn desk(id: u64, mut r: http.At<Drawer.Routes>) -> http.Response { Drawer.handle(mut r) }
+    fn desk(id: u64, mut r: http.At<Drawer.Http.Routes>) -> http.Response { Drawer.Http.handle(mut r) }
 }
 
 priv fn post(path: str, json: str) -> (u16, str) {
-    provide { Desk.Fake, Desk.App } {
+    provide { Desk.Fake, Desk.Http.App } {
         let method: http.Method = if path.starts_with("/v1/many") { .Put } else { .Post }
         let res = http.call(method, path, "Content-Type: application/json\r\n", json)
         (res.status, std.bytes.to_str(res.body.as_bytes()) ?? "")
@@ -218,7 +218,7 @@ test "plain values in a list are checked too" {
 }
 
 test "a mounted API explains its bodies too" {
-    provide { Drawer.Fake, Office.Fake, Office.App } {
+    provide { Drawer.Fake, Office.Fake, Office.Http.App } {
         let res = http.call(.Post, "/desks/3/strict", "Content-Type: application/json\r\n", "{}")
         let body = std.bytes.to_str(res.body.as_bytes()) ?? ""
         assert res.status == 422 && body.contains("\"errors\":{\"n\":[\"is required\"]}")
@@ -266,7 +266,7 @@ priv struct Tiny { pub stars: Stars }
 priv layer Pairs.Fake: Pairs { fn add(pair: Pair<Tiny>) -> u64 { pair.others.len() } }
 
 test "generic bodies are checked down to what they hold" {
-    provide { Pairs.Fake, Pairs.App, spatter.Defaults } {
+    provide { Pairs.Fake, Pairs.Http.App, spatter.Defaults } {
         let send = "Content-Type: application/json\r\n"
         assert http.call(.Post, "/pairs", send, r#"{"first":{"stars":1},"others":[{"stars":2}]}"#).status == 200
         let bad = http.call(.Post, "/pairs", send, r#"{"first":{"stars":0},"others":[{"stars":2},{"stars":9}],"last":{"held":{}}}"#)

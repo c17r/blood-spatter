@@ -38,7 +38,7 @@ priv fn package_file(package: str) -> str {
     let text = r##"Package {
     name: "APP"
     version: "0.1.0"
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     entry: "APP.main"
     deps: [
         Dep { name: "spatter", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "vVERSION", path: "spatter" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

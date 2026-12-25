@@ -4,9 +4,9 @@ namespace starter_plain
 test "a todo can be added, changed and removed" {
     provide {
         std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
-        Todos.Database, Todos.App, spatter.Defaults, http.Call.Loopback
+        Todos.Database, Todos.Http.App, spatter.Defaults, http.Call.Loopback
     } {
-        let api = Todos.Client { base: "http://local" }
+        let api = Todos.Http.Client { base: "http://local" }
         let made = api.add(NewTodo { title: Title("milk") })?
         assert made == Todo { id: made.id, title: "milk", done: false }
 
@@ -22,7 +22,7 @@ test "a todo can be added, changed and removed" {
 test "a todo needs a title" {
     provide {
         std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
-        Todos.Database, Todos.App, spatter.Defaults
+        Todos.Database, Todos.Http.App, spatter.Defaults
     } {
         let answer = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": ""}"#)
         assert answer.status == 422

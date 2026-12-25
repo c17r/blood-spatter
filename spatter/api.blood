@@ -3,11 +3,11 @@
 /// Covers [[spatter.Api]].
 namespace spatter
 
-/// Turns a `service` into an HTTP API. For `service Todos` it generates `Todos.App`, the layer that
-/// answers requests, and `Todos.Client`, a typed client for tests and other programs.
+/// Turns a `service` into an HTTP API. For `service Todos` it generates `Todos.Http.App`, the layer that
+/// answers requests, and `Todos.Http.Client`, a typed client for tests and other programs.
 ///
 /// Operations are described with blood's own `@http.get`, `@http.body` and the rest, and
-/// `@http.api(prefix: "/api")` on the service puts a path in front of all of them. The code
+/// `@http.Api(prefix: "/api")` on the service puts a path in front of all of them. The code
 /// comes from `http.Api`. `outputs` and `uses` therefore repeat what `http.Api` declares in the
 /// release spatter targets, and have to be updated with it. What spatter adds
 /// are the explanation of a refused JSON body (`validation.blood`), the checks that `@spatter.auth`
@@ -17,21 +17,22 @@ namespace spatter
     spatter.derive_api,
     attr_owner: spatter.validation,
     outputs: [
-        "struct {T}.Routes",
-        "enum {T}.Route",
-        "struct {T}.Url",
-        "fn {T}.Routes.register",
-        "impl http.ApiTable for {T}.Routes",
-        "fn {T}.Url.of",
-        "fn {T}.contract",
-        "fn {T}.handle",
-        "layer {T}.App",
-        "struct {T}.Client",
-        "fn {T}.Url.{op}",
-        "fn {T}.Client.{op}",
+        "struct {T}.Http",
+        "struct {T}.Http.Routes",
+        "enum {T}.Http.Route",
+        "struct {T}.Http.Url",
+        "fn {T}.Http.Routes.register",
+        "impl http.ApiTable for {T}.Http.Routes",
+        "fn {T}.Http.Url.of",
+        "fn {T}.Http.contract",
+        "fn {T}.Http.handle",
+        "layer {T}.Http.App",
+        "struct {T}.Http.Client",
+        "fn {T}.Http.Url.{op}",
+        "fn {T}.Http.Client.{op}",
     ],
     uses: [
-        http.api,
+        http.Api,
         http.get,
         http.post,
         http.put,

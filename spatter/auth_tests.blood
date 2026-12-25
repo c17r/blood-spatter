@@ -67,11 +67,11 @@ priv layer Closed.Fake: Closed {
 @derive(spatter.Api)
 priv service Building {
     @http.mount(path: "/a")
-    fn closed(mut r: http.At<Closed.Routes>) -> http.Response
+    fn closed(mut r: http.At<Closed.Http.Routes>) -> http.Response
 
     @http.mount(path: "/b")
     @spatter.auth(role: "guard")
-    fn notes(mut r: http.At<Vault.Routes>) -> http.Response
+    fn notes(mut r: http.At<Vault.Http.Routes>) -> http.Response
 
     @http.get(path: "/lobby")
     fn lobby() -> str
@@ -86,8 +86,8 @@ priv service Vault {
 priv layer Vault.Fake: Vault { fn vault() -> str { "gold" } }
 
 priv layer Building.Fake: Building needs { Closed, Vault, User } {
-    fn closed(mut r: http.At<Closed.Routes>) -> http.Response { Closed.handle(mut r) }
-    fn notes(mut r: http.At<Vault.Routes>) -> http.Response { Vault.handle(mut r) }
+    fn closed(mut r: http.At<Closed.Http.Routes>) -> http.Response { Closed.Http.handle(mut r) }
+    fn notes(mut r: http.At<Vault.Http.Routes>) -> http.Response { Vault.Http.handle(mut r) }
     fn lobby() -> str { "lobby" }
 }
 
@@ -107,7 +107,7 @@ priv fn options(secret: str) -> AppOptions { AppOptions { secret: secret.clone()
 priv fn get(path: str, headers: str = "") -> u16 needs { http.App } { http.call(.Get, path, headers).status }
 
 test "open endpoints ask nothing" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
         assert body_of(http.call(.Get, "/open")) == "hello "
         spatter.Auth.sign_in("ada", [])
         assert body_of(http.call(.Get, "/open")) == "hello ada"
@@ -115,7 +115,7 @@ test "open endpoints ask nothing" {
 }
 
 test "strangers get 401 and the wrong people 403" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults } {
         let stranger = http.call(.Get, "/me")
         assert stranger.status == 401 && stranger.content_type == "application/problem+json"
         assert stranger.header("WWW-Authenticate") == .Some("Bearer")
@@ -134,7 +134,7 @@ test "strangers get 401 and the wrong people 403" {
 }
 
 test "a policy is a function" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
         assert http.call(.Put, "/notes/4").status == 401
         spatter.Auth.sign_in("ada", ["member"])
         assert http.call(.Put, "/notes/4").status == 403
@@ -144,7 +144,7 @@ test "a policy is a function" {
 }
 
 test "a whole service can be closed, with exceptions" {
-    provide { Closed.Fake, Closed.App, spatter.Auth.Test, spatter.Base } {
+    provide { Closed.Fake, Closed.Http.App, spatter.Auth.Test, spatter.Base } {
         assert get("/closed") == 401 && get("/closed/boss") == 401 && get("/closed/hours") == 200
         spatter.Auth.sign_in("ada", ["boss"])
         assert get("/closed/boss") == 403
@@ -156,7 +156,7 @@ test "a whole service can be closed, with exceptions" {
 }
 
 test "mounting a service keeps its checks and can add one" {
-    provide { Closed.Fake, Vault.Fake, Building.Fake, Building.App, spatter.Auth.Test, spatter.Base } {
+    provide { Closed.Fake, Vault.Fake, Building.Fake, Building.Http.App, spatter.Auth.Test, spatter.Base } {
         assert get("/a/closed") == 401 && get("/a/closed/hours") == 200 && get("/b/vault") == 401 && get("/lobby") == 200
         spatter.Auth.sign_in("ada", ["staff"])
         assert get("/a/closed") == 200 && get("/b/vault") == 403
@@ -166,7 +166,7 @@ test "mounting a service keeps its checks and can add one" {
 }
 
 test "tokens work until they expire, and altered ones never" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
         // Without a secret nothing is accepted.
         assert spatter.Auth.token("ada", []) == "" && get("/me", "Authorization: Bearer x.y.z\r\n") == 401
         AppState.configure(options(SECRET))
@@ -194,7 +194,7 @@ priv fn cookie_of(res: http.Response) -> str {
 }
 
 test "signing in sets a cookie that works until it expires" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
         AppState.configure(options(SECRET))
         let signed_in = http.call(.Post, "/login/ada")
         let line = signed_in.header("Set-Cookie") ?? ""
@@ -216,7 +216,7 @@ test "signing in sets a cookie that works until it expires" {
 }
 
 test "a token is not a cookie and a cookie not a token" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.JwtAndCookie, FixedClock, spatter.Base } {
         AppState.configure(options(SECRET))
         let value = cookie_of(http.call(.Post, "/login/ada")).split("=")[1]
         assert get("/me", "Authorization: Bearer $value\r\n") == 401
@@ -237,13 +237,13 @@ priv fn asks_for_secret() -> bool needs { http.App, AppState } fails { http.Rout
 }
 
 test "only sign-in layers ask for a secret" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Cors, spatter.Defaults } { assert !asks_for_secret()? }
-    provide { Vault.Fake, Vault.App, spatter.Auth.Jwt, FixedClock, spatter.Defaults } { assert asks_for_secret()? }
-    provide { Vault.Fake, Vault.App, spatter.Auth.Cookie, FixedClock, spatter.Defaults } { assert asks_for_secret()? }
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Cors, spatter.Defaults } { assert !asks_for_secret()? }
+    provide { Vault.Fake, Vault.Http.App, spatter.Auth.Jwt, FixedClock, spatter.Defaults } { assert asks_for_secret()? }
+    provide { Vault.Fake, Vault.Http.App, spatter.Auth.Cookie, FixedClock, spatter.Defaults } { assert asks_for_secret()? }
 }
 
 test "an endpoint's limit counts per caller" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults } {
         AppState.configure(AppOptions { limit_per_minute: 0, address_header: "X-Forwarded-For" })
         let one = "X-Forwarded-For: 10.0.0.1\r\n"
         for _ in 0..3u64 { assert http.call(.Post, "/login/ada", one).status == 200; spatter.Auth.sign_out() }
@@ -259,7 +259,7 @@ test "an endpoint's limit counts per caller" {
 }
 
 test "IPv6 addresses count per network and IPv4 ones per address" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
         AppState.configure(AppOptions { limit_per_minute: 0, address_header: "X-Real-Ip" })
         for i in 1..4u64 { assert http.call(.Post, "/login/a", "X-Real-Ip: 2001:db8:1:2::$i\r\n").status == 200; spatter.Auth.sign_out() }
         assert http.call(.Post, "/login/a", "X-Real-Ip: 2001:db8:1:2::9\r\n").status == 429
@@ -270,7 +270,7 @@ test "IPv6 addresses count per network and IPv4 ones per address" {
 }
 
 test "the app's limit covers every endpoint and counts signed-in callers on their own" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Base } {
         for _ in 0..20u64 { assert get("/open") == 200 }
         AppState.configure(AppOptions { limit_per_minute: 2, address_header: "" })
         assert get("/open") == 200 && get("/open") == 200 && get("/open") == 429 && get("/nowhere") == 429
@@ -280,7 +280,7 @@ test "the app's limit covers every endpoint and counts signed-in callers on thei
 }
 
 test "only listed sites may call from a browser" {
-    provide { Notes.Fake, Notes.App, spatter.RateLimit, spatter.Auth.Test, spatter.Cors, spatter.Defaults } {
+    provide { Notes.Fake, Notes.Http.App, spatter.RateLimit, spatter.Auth.Test, spatter.Cors, spatter.Defaults } {
         let good = "Origin: https://app.example.com\r\n"
         let asks = "Access-Control-Request-Method: GET\r\n"
         assert http.call(.Get, "/open", good).header("Access-Control-Allow-Origin") is .None

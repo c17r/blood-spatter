@@ -72,7 +72,7 @@ priv fn develop() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proces
     }
 }
 
-priv const BUILDS: str = ".blood/spatter"
+priv const BUILDS: str = ".spatter"
 
 /// Where build number `build` goes.
 priv fn program(build: u64) -> str { "$BUILDS/app-${build % 2}" }

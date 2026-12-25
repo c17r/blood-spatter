@@ -51,7 +51,7 @@ The derive makes two more things: `Emails.Queue`, which queues a job, and `Email
 provide {
     spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
     spatter.sql.Jobs, Emails.Log, Emails.Jobs,
-    Todos.Database, Todos.App, spatter.Defaults
+    Todos.Database, Todos.Http.App, spatter.Defaults
 } { .. }
 ```
 

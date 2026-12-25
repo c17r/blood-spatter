@@ -3,7 +3,7 @@
 A web framework for [Blood](https://blood-lang.org), inspired by ASP.NET.
 
 > [!WARNING]
-> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.22 on macOS and Linux.
+> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.23 on macOS and Linux.
 
 ```blood
 @derive(spatter.Api)
@@ -13,7 +13,7 @@ pub service Todos {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { spatter.Host, Todos.Memory, Todos.App, spatter.Defaults } {
+    provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Defaults } {
         spatter.run()?
     }
 }
@@ -21,7 +21,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 
 The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood). New to spatter? Read [Getting started](../docs/getting-started.md) first. This page is the reference.
 
-- **`spatter.Api`** generates `Todos.App`, which answers requests, and `Todos.Client`, a typed client. Routes use Blood's own `@http.*` attributes. `@http.api(prefix: "/api")` on the service goes in front of all of them.
+- **`spatter.Api`** generates `Todos.Http.App`, which answers requests, and `Todos.Http.Client`, a typed client. Routes use Blood's own `@http.*` attributes. `@http.Api(prefix: "/api")` on the service goes in front of all of them.
 - **`spatter.Host`** is the machine the app runs on: files, network, clock and a log on stderr. Tests leave it out.
 - **`spatter.run()`** reads the settings and serves until Ctrl-C or a termination signal, then lets open requests finish.
 
@@ -40,7 +40,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 To leave one out, list the ones you want instead of `spatter.Defaults`, followed by `spatter.Base`:
 
 ```blood
-provide { spatter.Host, Todos.Memory, Todos.App, spatter.Health, spatter.RequestLog, spatter.Base } { .. }
+provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Health, spatter.RequestLog, spatter.Base } { .. }
 ```
 
 `spatter.Base` is what spatter's own layers stand on, and holds the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
@@ -83,7 +83,7 @@ A body that breaks a rule is answered with `422` and every invalid field at once
 
 Limits:
 
-- Blood 0.0.22 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
+- Blood 0.0.23 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
 - Only JSON bodies are explained this way. For forms, and for path and query parameters, Blood stops at the first invalid one.
 - In a type that contains itself, the inner ones are reported as a whole.
 
@@ -129,7 +129,7 @@ let token = spatter.Auth.token("ada", ["admin"])  // for API clients, which send
 Then say in `main` what the app accepts: `spatter.Auth.Cookie`, `spatter.Auth.Jwt` or `spatter.Auth.JwtAndCookie`. Without one, an app with `@spatter.auth` doesn't compile.
 
 ```blood
-provide { spatter.Host, Todos.Memory, Todos.App, spatter.Auth.Cookie, spatter.Defaults } { .. }
+provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Auth.Cookie, spatter.Defaults } { .. }
 ```
 
 Set `auth.secret` to at least 32 random characters, for example from `openssl rand -hex 32`. Keep it out of your repository. The app doesn't start without it.
@@ -137,7 +137,7 @@ Set `auth.secret` to at least 32 random characters, for example from `openssl ra
 In tests, `spatter.Auth.Test` needs no secret:
 
 ```blood
-provide { Todos.Memory, Todos.App, spatter.Auth.Test, spatter.Defaults } {
+provide { Todos.Memory, Todos.Http.App, spatter.Auth.Test, spatter.Defaults } {
     spatter.Auth.sign_in("ada", ["member"])
     assert http.call(.Delete, "/todos/1").status == 403
 }
@@ -179,7 +179,7 @@ With everything in place, the order is:
 
 ```blood
 provide {
-    spatter.Host, Todos.Memory, Todos.App,
+    spatter.Host, Todos.Memory, Todos.Http.App,
     spatter.RateLimit, spatter.Auth.Cookie, spatter.Cors, spatter.Defaults
 } { .. }
 ```
@@ -206,7 +206,7 @@ Outside development both addresses answer `404`. `docs.enabled = true` turns the
 Limits:
 
 - Only services that derive `spatter.Api` are described in full. One that derives `http.Api` is missing, or shows up without its types when another service mounts it.
-- Comments on types and their fields don't reach the docs, because Blood 0.0.22 doesn't pass them on. A field with `@spatter.validation(message: "..")` shows that message.
+- Comments on types and their fields don't reach the docs yet. A field with `@spatter.validation(message: "..")` shows that message.
 - A rule that isn't a range or a length shows as "Has a rule of its own". Enums whose variants hold something, and fields with a hand-written JSON name (`rename:`), aren't described.
 - The page loads nothing from other sites, and keeps a token you enter only until you close it. "Try it" can't set cookies, but sends those the browser already has.
 

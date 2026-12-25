@@ -4,6 +4,7 @@ namespace spatter_cli
 priv fn shared_files() -> Vec<File> {
     [
         File { path: ".dockerignore", text: r##".blood
+.spatter
 .git
 .env
 .env.*
@@ -12,6 +13,7 @@ starter_app
 *.db-*
 "## },
         File { path: ".gitignore", text: r##".blood/
+.spatter/
 /starter_app
 *.db
 *.db-*
@@ -21,8 +23,8 @@ starter_app
         File { path: "Dockerfile", text: r##"# Builds the app, then copies it into a small image without the compiler.
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
-RUN curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh -o /tmp/install.sh \
-    && sh /tmp/install.sh --version 0.0.22
+RUN curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/install.sh \
+    && sh /tmp/install.sh --version 0.0.23
 ENV PATH="/root/.blood/bin:$PATH"
 WORKDIR /src
 # Fetched on their own, so that Docker only does it again when they change.
@@ -105,7 +107,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Err
         // The last layer listed sees a request first.
         provide {
             spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
-            Todos.Database, Todos.App, spatter.Defaults
+            Todos.Database, Todos.Http.App, spatter.Defaults
         } {
             sql.migrate(migrations())?
             spatter.run()?
@@ -212,9 +214,9 @@ namespace starter_plain
 test "a todo can be added, changed and removed" {
     provide {
         std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
-        Todos.Database, Todos.App, spatter.Defaults, http.Call.Loopback
+        Todos.Database, Todos.Http.App, spatter.Defaults, http.Call.Loopback
     } {
-        let api = Todos.Client { base: "http://local" }
+        let api = Todos.Http.Client { base: "http://local" }
         let made = api.add(NewTodo { title: Title("milk") })?
         assert made == Todo { id: made.id, title: "milk", done: false }
 
@@ -230,7 +232,7 @@ test "a todo can be added, changed and removed" {
 test "a todo needs a title" {
     provide {
         std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
-        Todos.Database, Todos.App, spatter.Defaults
+        Todos.Database, Todos.Http.App, spatter.Defaults
     } {
         let answer = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": ""}"#)
         assert answer.status == 422
@@ -304,7 +306,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Err
         // The last layer listed sees a request first.
         provide {
             spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
-            Users.Database, Todos.Database, Api.Live, Api.App,
+            Users.Database, Todos.Database, Api.Live, Api.Http.App,
             spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
         } {
             sql.migrate(migrations())?
@@ -416,15 +418,15 @@ namespace starter_auth
 @derive(spatter.Api)
 pub service Api {
     @http.mount(path: "/users")
-    fn users(mut r: http.At<Users.Routes>) -> http.Response
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response
 
     @http.mount(path: "/todos")
-    fn todos(mut r: http.At<Todos.Routes>) -> http.Response
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response
 }
 
 pub layer Api.Live: Api needs { Users, Todos, spatter.User, spatter.Limits } {
-    fn users(mut r: http.At<Users.Routes>) -> http.Response { Users.handle(mut r) }
-    fn todos(mut r: http.At<Todos.Routes>) -> http.Response { Todos.handle(mut r) }
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response { Users.Http.handle(mut r) }
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response { Todos.Http.handle(mut r) }
 }
 "## },
         File { path: "passwords.blood", text: r##"/// Turns passwords into something safe to store. Only the result goes into the database, and it
@@ -551,7 +553,7 @@ pub layer Users.Database: Users needs { sql.Db, std.Log, std.sys.Random, spatter
 namespace starter_auth
 
 priv bundle TestApp = {
-    Users.Database, Todos.Database, Api.Live, Api.App,
+    Users.Database, Todos.Database, Api.Live, Api.Http.App,
     spatter.RateLimit, spatter.Auth.Test, spatter.Defaults
 }
 

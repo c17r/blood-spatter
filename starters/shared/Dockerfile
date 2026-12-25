@@ -1,8 +1,8 @@
 # Builds the app, then copies it into a small image without the compiler.
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
-RUN curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh -o /tmp/install.sh \
-    && sh /tmp/install.sh --version 0.0.22
+RUN curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/install.sh \
+    && sh /tmp/install.sh --version 0.0.23
 ENV PATH="/root/.blood/bin:$PATH"
 WORKDIR /src
 # Fetched on their own, so that Docker only does it again when they change.

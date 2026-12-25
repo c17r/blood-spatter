@@ -351,8 +351,8 @@ priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses
     ])
 }
 
-/// Makes the API in `plan` able to describe itself. `{T}.Routes.push_endpoints` adds an endpoint's
-/// details when asked to, and `{T}.App.routes` answers with the description in place of routes.
+/// Makes the API in `plan` able to describe itself. `{T}.Http.Routes.push_endpoints` adds an endpoint's
+/// details when asked to, and `{T}.Http.App.routes` answers with the description in place of routes.
 priv fn document(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
     let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return plan.clone() }

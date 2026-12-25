@@ -3,7 +3,7 @@
 namespace starter_auth
 
 priv bundle TestApp = {
-    Users.Database, Todos.Database, Api.Live, Api.App,
+    Users.Database, Todos.Database, Api.Live, Api.Http.App,
     spatter.RateLimit, spatter.Auth.Test, spatter.Defaults
 }
 

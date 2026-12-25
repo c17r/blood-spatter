@@ -43,7 +43,7 @@ pub service DocComments {
 
 /// Posts and "quotes".
 @derive(spatter.Api)
-@http.api(prefix: "/api")
+@http.Api(prefix: "/api")
 pub service DocPosts {
     /// One post.
     ///
@@ -74,7 +74,7 @@ pub service DocPosts {
     fn file(rest: str) -> Vec<u8>
 
     @http.mount(path: "/posts/{id}/comments")
-    fn comments(id: u64, mut r: http.At<DocComments.Routes>) -> http.Response
+    fn comments(id: u64, mut r: http.At<DocComments.Http.Routes>) -> http.Response
 }
 
 /// The JSON at `path`, whose parts have `>` between them, as text.
@@ -90,7 +90,7 @@ priv fn sample() -> str {
     let b = http.RouterBuilder.new()
     try {
         b.push_prefix(DESCRIBE)?
-        spatter.internal.describe<DocPosts.Routes>(mut b)?
+        spatter.internal.describe<DocPosts.Http.Routes>(mut b)?
     } catch { _ => return "failed" }
     openapi_of(read_description(b.current_prefix().to_owned()), ApiInfo { title: "Posts", version: "2.0", token: true, cookie: false })
 }
@@ -161,7 +161,7 @@ test "protected endpoints say who may use them" {
 test "a hidden endpoint is left out" { assert !sample().contains("secret") }
 
 test "asking for the contract says nothing about docs" {
-    let all = DocPosts.contract()
+    let all = DocPosts.Http.contract()
     assert std.text.join(all.endpoints[0].errors, " ") == "DocGone NotFound"
     assert all.endpoints[0].path == "/api/posts/{id}"
 }
@@ -176,7 +176,7 @@ priv layer DocOpen.Fake: DocOpen { fn hello() -> str { "hello" } }
 priv fn text_of(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
 
 test "docs are off unless switched on" {
-    provide { DocOpen.Fake, DocOpen.App, spatter.Defaults } {
+    provide { DocOpen.Fake, DocOpen.Http.App, spatter.Defaults } {
         assert http.call(.Get, "/openapi.json").status == 404
         assert http.call(.Get, "/docs").status == 404
         AppState.configure(AppOptions { docs: true })
@@ -189,7 +189,7 @@ test "docs are off unless switched on" {
 }
 
 test "an app without users has docs without users" {
-    provide { DocOpen.Fake, DocOpen.App, spatter.Defaults } {
+    provide { DocOpen.Fake, DocOpen.Http.App, spatter.Defaults } {
         AppState.configure(AppOptions { docs: true })
         let doc = text_of(http.call(.Get, "/openapi.json"))
         assert at(doc, "paths>/hello>get>responses>200>description") == "\"OK\""

@@ -7,7 +7,7 @@ This guide takes you from nothing to a tested API with a database.
 
 ## Install
 
-1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22. On Linux it also needs Clang 16 or newer.
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.23. On Linux it also needs Clang 16 or newer.
 2. Build the `spatter` command:
 
 ```sh
@@ -69,7 +69,7 @@ pub layer Todos.Database: Todos needs { sql.Db, std.Log } { .. }
 ```blood
 provide {
     spatter.Host, sql.sqlite.Open(settings.database, readers: 4),
-    Todos.Database, Todos.App, spatter.Defaults
+    Todos.Database, Todos.Http.App, spatter.Defaults
 } { .. }
 ```
 
@@ -113,7 +113,7 @@ Tests run the whole app in memory, each with an empty database of its own. Add o
 test "a priority is from 1 to 5" {
     provide {
         std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
-        Todos.Database, Todos.App, spatter.Defaults
+        Todos.Database, Todos.Http.App, spatter.Defaults
     } {
         let good = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "milk", "priority": 1}"#)
         assert good.status == 201
