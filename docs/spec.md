@@ -224,7 +224,8 @@ Uses Blood's `html` package, which is new in 0.0.23.
 |---|---|
 | Pages | Functions that return HTML, with values escaped automatically. A layout is a function that takes a page |
 | Template files | An optional extra, right after pages as code. They have values, `if`, `for`, layouts and includes. **Undecided:** read when the app starts, or turned into Blood code |
-| Static files | From `public/`, cached by browsers. No bundling of CSS or JavaScript |
+| Error pages | People get a page that says what is wrong, which the app can replace. APIs keep answering JSON |
+| Static files | From `public/`, of any size, cached by browsers. No bundling of CSS or JavaScript |
 | Forms | The same rules as JSON. An invalid form comes back with what was typed, except passwords, and a message beside each field |
 | CSRF protection | On by default for forms. APIs that use tokens aren't affected |
 | Sessions | For temporary data, in the database or in memory. Sign-in stays separate, in its own cookie |
@@ -239,8 +240,8 @@ Uses Blood's `html` package, which is new in 0.0.23.
 
 **Order of work**
 
-6. Several requests at a time (**done**), new Blood release (waiting for it)
-7. Pages as code, layouts, static files, then template files
+6. Several requests at a time (**done**), new Blood release (**done**)
+7. Pages as code, layouts, static files (**done**), then template files
 8. Forms, CSRF protection, sessions
 9. Background jobs (**done** early, because they don't need the new release), uploads
 10. Live updates, response caching
@@ -322,7 +323,7 @@ Not planned: a Blazor-style UI.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
 8. **Docs are on in development only.** `docs.enabled = true` turns them on elsewhere, for anyone. `@spatter.docs(hidden: true)` leaves out an endpoint.
 9. **Two starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. PostgreSQL is explained in a guide.
-10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. It doesn't refresh the browser.
+10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. Pages in the browser refresh themselves.
 11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. Ready-made downloads come later.
 
 ## What has been checked
@@ -332,6 +333,7 @@ On Blood 0.0.23, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 - all tests of the framework, the command, the example and both starters
 - `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
 - the `Dockerfile` of a new app
+- pages and public files, also of 300 MB
 - background jobs, with SQLite and PostgreSQL 18, through crashes, restarts and with up to four copies of the app
 
 On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.

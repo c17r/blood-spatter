@@ -353,7 +353,8 @@ priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses
 
 /// Makes the API in `plan` able to describe itself. `{T}.Http.Routes.push_endpoints` adds an endpoint's
 /// details when asked to, and `{T}.Http.App.routes` answers with the description in place of routes.
-priv fn document(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+/// With `hidden`, all it says about each endpoint is to leave it out.
+priv fn document(s: std.meta.Schema, plan: std.meta.DerivePlan, hidden: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
     let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return plan.clone() }
     let docs = std.meta.declared_use(s, "spatter.docs")?
@@ -375,7 +376,7 @@ priv fn document(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.Deri
         let .Some(op) = ops.find({ o => o.sig.name == name }) else { fail refuse_op(name, "spatter can't describe this endpoint") }
         let prefix = std.meta.param(mut b, 0u32)
         let asked = call(mut b, u.describing, [], [prefix])
-        let details = details_expr(mut b, mut known, u, op)?
+        let details = if hidden { call(mut b, std.meta.declared_use(s, "spatter.internal.hidden")?, [], []) } else { details_expr(mut b, mut known, u, op)? }
         let nothing = std.meta.str_lit(mut b, "")
         let extra = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond: asked, then_branch: details, else_branch: nothing })
         let last = args.len() - 1

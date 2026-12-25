@@ -1,0 +1,100 @@
+/// Compile-time half of `pages.blood`.
+namespace spatter
+
+/// Compile-time deriver for `@derive(spatter.Pages)`: what [[spatter.Api]] generates, without the
+/// client, and with answers and errors for people.
+@budget(max_steps: 16000000)
+pub fn spatter.derive_pages(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        refuse_options(s)?
+        refuse_other_answers(s)?
+        let guarded = guard_routes(s, document(s, http_api(s)?, true)?)?
+        explain_bodies(s, use_workers(s, answer_people(s, guarded)?)?)?
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+priv fn is_path(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> bool {
+    if s.types[ty.id] is .Named { def, .. } { std.meta.def_info(s, def).path == path } else { false }
+}
+
+priv fn refuse_other_answers(s: std.meta.Schema) fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else { return }
+    for op in ops {
+        let ty = op.sig.return_type
+        let plain = argument_of(s, ty, "http.With") ?? ty
+        if !is_path(s, plain, "html.Html") && !is_path(s, ty, "http.Response") {
+            fail refuse_op(op.sig.name, "a page returns `html.Html`, or `http.Response` for anything else, such as a redirect. For data, make a service that derives `spatter.Api`")
+        }
+    }
+}
+
+/// Puts a call of `callee` around expression `at` of `b`.
+priv fn wrap(mut b: std.meta.Builder, at: u64, callee: std.meta.Def) {
+    let inner = std.meta.push_expr(mut b, b.exprs[at].clone())
+    let moved = std.meta.CallArg { convention: .Move, value: inner }
+    b.exprs[at] = std.meta.ExprNode.Call { callee, type_args: [], has_member: false, member: "", args: [moved] }
+}
+
+/// The calls of `checks` in front of a service that `exprs` mounts. It may well be an API, so its
+/// strangers get no page.
+priv fn mount_checks(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>, checks: Vec<u64>) -> Vec<u64> fails { std.meta.Refused } {
+    let in_range = std.meta.declared_use(s, "http.internal.in_range")?
+    let out: Vec<u64> = []
+    for e in exprs {
+        let std.meta.ExprNode.If { cond, then_branch, .. } = e else { continue }
+        let std.meta.ExprNode.Call { callee, .. } = exprs[cond.id] else { continue }
+        if callee.id != in_range.id { continue }
+        // What `unless_refused` made: check after check, each in the last arm of the one before.
+        let at = then_branch.id
+        while exprs[at] is .Match { scrutinee, arms } && exprs[scrutinee.id] is .Call { callee: check, .. } && checks.contains(check.id) {
+            out.push(scrutinee.id)
+            at = arms[arms.len() - 1].body.id
+        }
+    }
+    out
+}
+
+/// Answers with HTML in the API in `plan`, marks its errors, and leaves out its client.
+priv fn answer_people(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let json = std.meta.declared_use(s, "http.internal.response_json")?
+    let with_json = std.meta.declared_use(s, "http.internal.with_json")?
+    let page = std.meta.declared_use(s, "spatter.internal.page_response")?
+    let with_page = std.meta.declared_use(s, "spatter.internal.page_with")?
+    let answer = std.meta.declared_use(s, "spatter.internal.page_answer")?
+    let refusal = std.meta.declared_use(s, "spatter.internal.page_refusal")?
+    let match_offset = std.meta.declared_use(s, "http.internal.match_offset")?
+    let checks: Vec<u64> = [
+        std.meta.declared_use(s, "spatter.internal.unauthorized")?.id,
+        std.meta.declared_use(s, "spatter.internal.forbidden")?.id,
+        std.meta.declared_use(s, "spatter.internal.over_limit")?.id,
+    ]
+    let of_mounts = mount_checks(s, exprs, checks)?
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    for i in 0..exprs.len() {
+        match exprs[i] {
+            .Call { callee, args, .. } => {
+                if callee.id == json.id { b.exprs[i] = .Call { callee: page, type_args: [], has_member: false, member: "", args: args.clone() } }
+                if callee.id == with_json.id { b.exprs[i] = .Call { callee: with_page, type_args: [], has_member: false, member: "", args: args.clone() } }
+                if checks.contains(callee.id) && !of_mounts.contains(i) { wrap(mut b, i, refusal) }
+            },
+            _ => {},
+        }
+    }
+    // The routes of the service itself. A service it mounts answers errors in its own way.
+    for i in 0..exprs.len() {
+        let std.meta.ExprNode.Match { scrutinee, arms } = exprs[i] else { continue }
+        let std.meta.ExprNode.Call { callee, .. } = exprs[scrutinee.id] else { continue }
+        if callee.id != match_offset.id { continue }
+        for a in 0..arms.len() - 1 { wrap(mut b, arms[a].body.id, answer) }
+    }
+    let client = "${std.meta.def_info(s, s.target).name}.Http.Client"
+    let kept: Vec<std.meta.Item> = []
+    for item in items {
+        let name = match item { .Struct { name, .. } => name.clone(), .Fn { name, .. } => name.clone(), _ => "" }
+        if name != client && !name.starts_with("$client.") { kept.push(item.clone()) }
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: kept }
+}

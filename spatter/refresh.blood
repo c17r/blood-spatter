@@ -1,0 +1,83 @@
+/// Refreshing the browser while `spatter dev` runs. It happens around the app instead of in a layer,
+/// so its requests are not logged or counted by a rate limit.
+namespace spatter
+
+/// What `spatter dev` sets for the app it runs.
+priv const REFRESH_VAR: str = "SPATTER_REFRESH"
+
+/// Asks twice a second whether the app is still the one that made the page, and its public files
+/// still those of the first time. While the app restarts nobody answers, and it keeps asking.
+priv const REFRESH_SCRIPT: str = r#"(() => {
+  const app = new URL(document.currentScript.src).searchParams.get('app');
+  let files;
+  const look = async () => {
+    try {
+      const res = await fetch('/spatter-dev/version', { cache: 'no-store' });
+      if (res.ok) {
+        const now = (await res.text()).split(' ');
+        files ??= now[1];
+        if (now[0] !== app || now[1] !== files) return location.reload();
+      }
+    } catch { /* restarting */ }
+    setTimeout(look, 500);
+  };
+  look();
+})();
+"#
+
+/// Changes when a file in `folder` does.
+priv fn stamp_of(folder: str) -> str needs { std.sys.Fs } {
+    let all = ""
+    for f in files_in(folder) { all.push("${f.path} ${f.modified} ${f.len}\n") }
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(all))[0..6])
+}
+
+priv struct SeenFile { priv path: str, priv modified: i64, priv len: u64 }
+
+/// Every file in `folder` and the folders in it, without hidden ones.
+priv fn files_in(folder: str) -> Vec<SeenFile> needs { std.sys.Fs } {
+    let out: Vec<SeenFile> = []
+    let folders: Vec<str> = [folder.clone()]
+    let next = 0
+    while next < folders.len() {
+        let at = folders[next].clone()
+        next += 1
+        for e in std.sys.Fs.list(at) ?? [] {
+            if e.name.starts_with(".") { continue }
+            let path = std.path.join(at, e.name)
+            if e.kind is .Dir { folders.push(path); continue }
+            let stat = std.sys.Fs.stat(path) catch { _ => continue }
+            out.push(SeenFile { path, modified: stat.modified.ns, len: stat.len })
+        }
+    }
+    out.sort_by({ a, b => a.path.cmp(b.path) })
+    out
+}
+
+/// What the script asks for, unless the app has such an address itself.
+priv fn refresh_answer(req: http.Request) -> Option<http.Response> needs { AppState, std.sys.Fs } {
+    if req.match_status != 404 { return .None }
+    let path = path_of(req)
+    if !path.starts_with("/spatter-dev/") { return .None }
+    let options = AppState.options()
+    if options.refresh == "" { return .None }
+    match path {
+        "/spatter-dev/version" => .Some(page_part("text/plain; charset=utf-8", "${options.refresh} ${stamp_of(options.public_folder)}")),
+        "/spatter-dev/refresh.js" => .Some(page_part("text/javascript; charset=utf-8", REFRESH_SCRIPT)),
+        _ => .None,
+    }
+}
+
+/// Adds the script to `res` if it is a page. The API docs allow no scripts but their own.
+priv fn with_refresh(move res: http.Response) -> http.Response needs { AppState } {
+    if !is_html(res) || res.header("Content-Security-Policy") == .Some(DOCS_POLICY) { return res }
+    let app = AppState.options().refresh
+    if app == "" { return res }
+    let .Text(page) = res.body else { return res }
+    let parts = page.split("</body>")
+    if parts.len() < 2 { return res }
+    let last = parts[parts.len() - 1].clone()
+    let before = page[0..page.len() - last.len() - 7].clone()
+    res.body = .Text("$before<script src=\"/spatter-dev/refresh.js?app=$app\"></script></body>$last")
+    res
+}

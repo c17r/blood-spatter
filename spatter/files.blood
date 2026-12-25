@@ -1,0 +1,191 @@
+/// Files for browsers: images, styles, scripts, videos.
+///
+/// Covers [[spatter.PublicFiles]], [[spatter.asset]], [[Assets]].
+namespace spatter
+
+/// Serves the files in the folder `public.folder`, which is `public` unless set otherwise:
+/// `public/site.css` is at `/site.css`. Everything in it can be read by anyone.
+///
+/// A route of the app's own at the same address wins. Files and folders whose name starts with a
+/// dot are never served, except `.well-known`. Files can have any size, because large ones are sent
+/// in pieces.
+pub bundle spatter.PublicFiles = { Assets.FromFolder, ServeFiles }
+
+/// What pages need to know about public files.
+pub service Assets {
+    /// A short text that changes when the file at `path` does, or `""` when there is no such file.
+    fn version(path: str) -> str
+}
+
+/// The address of the public file at `path`, such as `/site.css`, with its version. Browsers keep
+/// the file for a year, and still get a new one at once, because its address changes:
+///
+///     html"""
+///     <link rel="stylesheet" href="${spatter.asset("/site.css")}">
+///     """
+pub fn spatter.asset(path: str) -> str needs { Assets } {
+    let version = Assets.version(path)
+    if version == "" { path.clone() } else { "$path?v=$version" }
+}
+
+/// Larger files are sent in pieces.
+priv const SENT_WHOLE: u64 = 1048576
+/// Larger files get their version from their size and time instead of what is in them.
+priv const HASHED: u64 = 16777216
+/// How much of a file is read at a time. `http` queues at most 256 KB for one connection.
+priv const PIECE: u64 = 32768
+
+/// The parts of `path` in the folder of public files, decoded, or `None` for one that isn't served.
+priv fn parts_of(path: str) -> Option<Vec<str>> {
+    if !path.starts_with("/") || path.ends_with("/") { return .None }
+    let out: Vec<str> = []
+    for part in path[1..path.len()].clone().split("/") {
+        let text = ""
+        std.url.decode_segment(part, mut text) catch { std.Malformed { .. } => return .None }
+        if text == "" || text.contains("/") || text.contains("\\") || text.contains("\0") { return .None }
+        if text.starts_with(".") && !(out.is_empty() && text == ".well-known") { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+/// What is known about the version of a file, and when it stops being true.
+priv struct Known { priv path: str, priv len: u64, priv modified: i64, priv version: str }
+
+priv fn known_version(all: Vec<Known>, path: str, len: u64, modified: i64) -> Option<str> {
+    for k in all { if k.path == path && k.len == len && k.modified == modified { return .Some(k.version.clone()) } }
+    .None
+}
+
+priv fn learn(mut all: Vec<Known>, path: str, len: u64, modified: i64, version: str) {
+    all.retain({ k => k.path != path })
+    all.push(Known { path: path.clone(), len, modified, version: version.clone() })
+}
+
+pub layer Assets.FromFolder: Assets needs { AppState, std.Log, std.sys.Fs } {
+    let seen: std.sync.Mutex<Vec<Known>> = std.sync.Mutex.new<Vec<Known>>([])
+
+    fn version(path: str) -> str {
+        let .Some(parts) = parts_of(path) else { return "" }
+        let file = "${AppState.options().public_folder}/${std.text.join(parts, "/")}"
+        let stat = std.sys.Fs.stat(file) catch { _ => {
+            std.Log.log(.Warn, "spatter", "there is no public file at $path", [])
+            return ""
+        } }
+        if !(stat.kind is .File) { return "" }
+        if seen.with({ all => known_version(all, file, stat.len, stat.modified.ns) }) is .Some(version) { return version }
+        let hash = if stat.len <= HASHED {
+            let bytes = std.sys.Fs.read(file) catch { _ => return "" }
+            std.hash.blake3(bytes)
+        } else { std.hash.blake3(std.bytes.of_str("${stat.len} ${stat.modified.ns}")) }
+        let version = std.enc.hex_str(hash[0..6])
+        seen.with({ mut all => learn(mut all, file, stat.len, stat.modified.ns, version) })
+        version
+    }
+}
+
+/// The version a browser asks for, in `?v=..`.
+priv fn asked_version(req: http.Request) -> str {
+    for pair in (std.bytes.to_str(req.query()) ?? "").split("&") { if pair.starts_with("v=") { return pair[2..pair.len()].clone() } }
+    ""
+}
+
+/// Says which part of which file an answer stands for, on its way to [[Streams]].
+priv const STREAM_MARK: str = "X-Spatter-Stream"
+
+/// A file being sent in pieces.
+pub struct Sending {
+    pub path: str,
+    /// The next byte to send, and where to stop.
+    pub at: u64, pub end: u64,
+    /// What the file was when sending began. If that changes, the rest would be of another file.
+    pub len: u64, pub modified: i64,
+    /// The connection it goes to, or `0` before the first piece.
+    pub conn: u64 = 0,
+}
+
+/// The answer whose body is the part of `path` that `head` describes.
+priv fn in_pieces(head: http.FileHead, path: str, from: u64, len: u64, modified: i64) -> http.Response needs { AppState } {
+    let id = AppState.send(Sending { path: path.clone(), at: from, end: from + len, len: head.total_len, modified })
+    let res = http.Response { status: head.status, content_type: head.content_type.clone(), headers: "", body: .SizedEmpty(len) }
+    res = res.with_header("Accept-Ranges", "bytes").with_header("ETag", head.etag).with_header("Last-Modified", head.last_modified)
+    if head.range is .Some(r) { res = res.with_header("Content-Range", "bytes ${r.start}-${r.end - 1}/${head.total_len}") }
+    if head.cache_control is .Some(text) { res = res.with_header("Cache-Control", text) }
+    res.with_header(STREAM_MARK, "$id")
+}
+
+pub layer ServeFiles: http.App needs { http.App, AppState, Assets, std.sys.Fs } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404
+        if !asks { return http.App.handle(mut req) }
+        let path = path_of(req)
+        let .Some(parts) = parts_of(path) else { return http.App.handle(mut req) }
+        let folder = AppState.options().public_folder
+        let file = "$folder/${std.text.join(parts, "/")}"
+        let stat = std.sys.Fs.stat(file) catch { _ => return http.App.handle(mut req) }
+        if !(stat.kind is .File) { return http.App.handle(mut req) }
+
+        // Only the address of this very version may be kept. While copies of an app are replaced one
+        // by one, a browser can ask an old copy for a new version.
+        let asked = asked_version(req)
+        let keep = asked != "" && asked == Assets.version(path)
+        let reply = http.open_static_file(std.path.OsPath.from_str(folder), path[1..path.len()].clone(), req, http.FileOptions {
+            index: .None, symlinks: .WithinRoot, redirect_trailing_slash: false,
+            cache_control: .Some(if keep { "public, max-age=31536000, immutable" } else { "no-cache" }),
+        })
+        match move reply {
+            .Reply(res) => if res.status == 404 { http.App.handle(mut req) } else { res },
+            .File { head, file: fd, offset, len } => if len > SENT_WHOLE && !head.is_head {
+                std.sys.Fs.close_quiet(move fd)
+                in_pieces(head, file, offset, len, stat.modified.ns)
+            } else {
+                http.StaticReply.File { head, file: fd, offset, len }.into_response(std.u64.MAX)
+            },
+        }
+    }
+    ..
+}
+
+/// The number in [[STREAM_MARK]] of `res`.
+priv fn stream_of(res: http.Response) -> Option<u64> {
+    let text = res.header(STREAM_MARK)?
+    .Some(std.text.parse_u64(text) catch { _ => return .None })
+}
+
+/// `res` the way `http` sends it.
+priv fn outcome_of(move res: http.Response) -> http.Outcome {
+    let .Some(id) = stream_of(res) else { return .Reply(move res) }
+    let head = http.ResponseHead.new(res.status)
+    head.headers.set("Content-Type", res.content_type) ?? ()
+    for line in res.headers.split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        let name = line[0..colon].clone()
+        if std.text.lower(name) == std.text.lower(STREAM_MARK) { continue }
+        head.headers.append(name, line[colon + 1..line.len()].trim()) ?? ()
+    }
+    .Pull { head, flight: http.FlightId.new(id) }
+}
+
+/// The next piece of what is being sent as `id`.
+priv fn next_piece(id: u64, conn: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { AppState, std.sys.Fs } {
+    let .Some(s) = AppState.sending(id) else { return .Abort }
+    let fd = std.sys.Fs.open(s.path, .Read) catch { _ => return .Abort }
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => { std.sys.Fs.close_quiet(move fd); return .Abort } }
+    let same = stat.len == s.len && stat.modified.ns == s.modified
+    let sent = if same { std.sys.Fs.read_at(fd, s.at, std.num.min(PIECE, s.end - s.at), mut out) catch { _ => 0 } } else { 0 }
+    std.sys.Fs.close_quiet(move fd)
+    if sent == 0 { AppState.sent(id, conn, 0); return .Abort }
+    AppState.sent(id, conn, sent)
+    if s.at + sent >= s.end { .Done } else { .More }
+}
+
+/// Connects the app to `http`'s connection loop, and sends large files in pieces.
+priv layer Streams: http.Exchange needs { http.App, AppState, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if refresh_answer(req) is .Some(res) { return .Reply(res) }
+        outcome_of(with_refresh(http.App.handle(mut req)))
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { next_piece(flight.raw(), meta.conn_id.raw(), mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { AppState.hung_up(meta.conn_id.raw()) }
+}

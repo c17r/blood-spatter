@@ -3,9 +3,9 @@
 /// Covers [[spatter.Base]], [[AppState]], [[AppOptions]], [[Caller]].
 namespace spatter
 
-/// What spatter's own layers stand on: a silent log, [[AppState]], and no background jobs. Part of [[spatter.Defaults]].
+/// What spatter's own layers stand on: a silent log, [[AppState]], plain error pages, and no background jobs. Part of [[spatter.Defaults]].
 /// An app that lists layers of its choice instead of those lists this one last.
-pub bundle spatter.Base = { AppState.Memory, std.Log.Null, spatter.Jobs.Handlers.None, spatter.Jobs.Source.None }
+pub bundle spatter.Base = { AppState.Memory, ErrorPage.Plain, std.Log.Null, spatter.Jobs.Handlers.None, spatter.Jobs.Source.None }
 
 /// Someone who signed in.
 @derive(std.Json, Eq, Show)
@@ -24,6 +24,9 @@ pub struct AppOptions {
     pub docs: bool = false,
     pub docs_title: str = "API",
     pub docs_version: str = "1.0.0",
+    pub public_folder: str = "public",
+    /// Differs every time the app starts, if pages should reload themselves then. Otherwise empty.
+    pub refresh: str = "",
 }
 
 /// Who sent the request being handled, and the settings.
@@ -46,6 +49,13 @@ pub shareable service AppState default AppState.Memory {
     /// The OpenAPI document, or `""` until someone has asked for it.
     fn openapi() -> str
     fn set_openapi(text: str) -> ()
+    /// Keeps `file` until it was sent, under the number this returns.
+    fn send(file: Sending) -> u64
+    fn sending(id: u64) -> Option<Sending>
+    /// Says that `count` more bytes of `id` went to connection `conn`. `0` gives up on it.
+    fn sent(id: u64, conn: u64, count: u64) -> ()
+    /// Forgets what was being sent to `conn`.
+    fn hung_up(conn: u64) -> ()
 }
 
 /// What belongs to the request that task `job` handles.
@@ -67,11 +77,37 @@ priv fn put_task(mut tasks: Vec<TaskState>, job: u64, caller: Option<Caller>, co
     if caller is .Some(_) || cookie != "" { tasks.push(TaskState { job, caller: caller.clone(), cookie: cookie.clone() }) }
 }
 
-priv struct AppStateData { priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str }
+/// Answers that never got sent, because a layer of the app replaced them. More than there can be
+/// connections, so that none is dropped before it starts.
+priv const MOST_UNSENT: u64 = 16384
+
+priv struct Files { priv next: u64, priv all: std.Map<u64, Sending> }
+
+priv fn add_file(mut f: Files, file: Sending) -> u64 {
+    f.next += 1
+    let _ = f.all.insert(f.next, file.clone())
+    if f.next > MOST_UNSENT { if f.all.get_cloned(f.next - MOST_UNSENT) is .Some(old) { if old.conn == 0 { let _ = f.all.remove(f.next - MOST_UNSENT) } } }
+    f.next
+}
+
+priv fn move_on(mut f: Files, id: u64, conn: u64, count: u64) {
+    let .Some(file) = f.all.get_cloned(id) else { return }
+    file.at += count
+    file.conn = conn
+    if count == 0 || file.at >= file.end { let _ = f.all.remove(id) } else { let _ = f.all.insert(id, file) }
+}
+
+priv fn forget(mut f: Files, conn: u64) {
+    if f.all.is_empty() { return }
+    let gone = [id for (id, file) in f.all.entries() if file.conn == conn]
+    for id in gone { let _ = f.all.remove(id) }
+}
+
+priv struct AppStateData { priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str, priv files: Files }
 
 pub layer AppState.Memory: AppState {
     let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
-        AppStateData { tasks: [], options: AppOptions {}, layers: [], openapi: "" }
+        AppStateData { tasks: [], options: AppOptions {}, layers: [], openapi: "", files: Files { next: 0, all: std.Map.new<u64, Sending>() } }
     )
 
     fn caller() -> Option<Caller> {
@@ -108,5 +144,9 @@ pub layer AppState.Memory: AppState {
     fn note(layer: str) -> () { std.sync.Shared.with_mutex(state, { mut s => if !s.layers.contains(layer) { s.layers.push(layer.clone()) } }) }
     fn noted(layer: str) -> bool { std.sync.Shared.with_mutex(state, { s => s.layers.contains(layer) }) }
     fn openapi() -> str { std.sync.Shared.with_mutex(state, { s => s.openapi.clone() }) }
+    fn send(file: Sending) -> u64 { std.sync.Shared.with_mutex(state, { mut s => add_file(mut s.files, file) }) }
+    fn sending(id: u64) -> Option<Sending> { std.sync.Shared.with_mutex(state, { s => s.files.all.get_cloned(id) }) }
+    fn sent(id: u64, conn: u64, count: u64) -> () { std.sync.Shared.with_mutex(state, { mut s => move_on(mut s.files, id, conn, count) }) }
+    fn hung_up(conn: u64) -> () { std.sync.Shared.with_mutex(state, { mut s => forget(mut s.files, conn) }) }
     fn set_openapi(text: str) -> () { std.sync.Shared.with_mutex(state, { mut s => s.openapi = text.clone() }) }
 }

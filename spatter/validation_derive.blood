@@ -177,7 +177,7 @@ priv fn bind(mut b: std.meta.Builder, name: str) -> std.meta.Pat { std.meta.push
 pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         refuse_options(s)?
-        explain_bodies(s, use_workers(s, guard_routes(s, document(s, http_api(s)?)?)?)?)?
+        explain_bodies(s, use_workers(s, guard_routes(s, document(s, http_api(s)?, false)?)?)?)?
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }
@@ -196,7 +196,7 @@ priv fn refuse_options(s: std.meta.Schema) fails { std.meta.Refused } {
     let std.meta.DefShape.Service { attrs, .. } = std.meta.def_info(s, s.target).shape else { return }
     for a in attrs {
         if a.by.id == s.trait_def.id && a.args.len() > 0 {
-            fail std.meta.Refused { field: "", reason: "`spatter.Api` has no options: write `@http.Api(prefix: \"/api\")`" }
+            fail std.meta.Refused { field: "", reason: "`${std.meta.def_info(s, s.trait_def).path}` has no options: write `@http.Api(prefix: \"/api\")`" }
         }
     }
 }

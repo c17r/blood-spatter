@@ -31,13 +31,15 @@ WORKDIR /src
 COPY package.blood package.lock ./
 RUN blood pkg fetch
 COPY . .
-RUN blood build -o /app/starter_app
+# An app without public files still has the folder.
+RUN mkdir -p public && blood build -o /app/starter_app
 
 FROM debian:trixie-slim
 RUN useradd --system app && mkdir /data && chown app /data
 WORKDIR /app
 COPY --from=build --chown=app /app/starter_app ./
 COPY --chown=app app.toml ./
+COPY --from=build --chown=app /src/public ./public
 USER app
 ENV SERVER__ADDRESS=0.0.0.0 DATABASE__PATH=/data/starter_app.db
 VOLUME /data

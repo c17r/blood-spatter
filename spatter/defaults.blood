@@ -3,7 +3,7 @@
 /// Covers [[spatter.Defaults]], [[RequestLog]], [[SecurityHeaders]], [[ProblemErrors]], [[Health]].
 namespace spatter
 
-/// Request log, security headers, problem-details errors, `/health`, and API docs in development.
+/// Request log, security headers, error pages, `/health`, and API docs in development.
 ///
 /// Goes last in `provide`, because the last layer listed sees the request first. To leave one out,
 /// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestLog, spatter.Base`.
@@ -64,12 +64,23 @@ priv fn is_bare_error(res: http.Response) -> bool {
     }
 }
 
-/// Gives errors that have no body of their own, such as an unknown path, the same RFC 9457 JSON
-/// shape as every other error. An error the app wrote itself is left alone.
-pub layer ProblemErrors: http.App needs { http.App } {
+/// Shows an [[ErrorPage]] for errors of [[spatter.Pages]], and to browsers that open an unknown
+/// address. Gives other errors that have no body of their own the same RFC 9457 JSON shape as every
+/// other error. An error the app wrote itself is left alone.
+pub layer ProblemErrors: http.App needs { http.App, ErrorPage } {
     fn handle(mut req: http.Request) -> http.Response {
+        let unknown = req.match_status == 404 || req.match_status == 405
+        let browser = unknown && wants_page(req)
         let res = http.App.handle(mut req)
+        let of_page = res.header(PAGE_MARK) is .Some(_)
+        if of_page || (browser && is_bare_error(res)) {
+            let page = http.Response.html(res.status, ErrorPage.render(res.status))
+            page.headers = without_header(res.headers, PAGE_MARK)
+            // The same address answers programs with something else, and caches must know.
+            return if of_page { page } else { page.with_header("Vary", "Accept") }
+        }
         if !is_bare_error(res) { return res }
+        if unknown { res = res.with_header("Vary", "Accept") }
         let problem = http.Response.status_problem(res.status)
         problem.headers = res.headers
         problem

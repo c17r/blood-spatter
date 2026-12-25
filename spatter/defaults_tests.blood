@@ -77,7 +77,7 @@ test "health answers only reads and only when the app has no such route" {
 }
 
 test "each default can be left out" {
-    provide { Site, std.Log.Null, ProblemErrors } {
+    provide { Site, spatter.Base, ProblemErrors } {
         assert http.call(.Get, "/health").status == 404
         assert http.call(.Get, "/").header("X-Frame-Options") is .None
     }

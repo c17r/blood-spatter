@@ -55,6 +55,8 @@ RestartSec=1
 WantedBy=multi-user.target
 ```
 
+If the app has public files, copy the folder `public` into `WorkingDirectory` as well.
+
 Then run `systemctl enable --now my-shop`. The user needs to be able to write in the folder of the database, and nobody else should be able to read `/etc/my-shop.env`.
 
 ## Why it has to be restarted

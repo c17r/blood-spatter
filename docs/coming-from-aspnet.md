@@ -24,6 +24,9 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | `ASPNETCORE_ENVIRONMENT` | `SPATTER_ENV` |
 | Options pattern | a struct with `@derive(config.Config)` and `spatter.load` |
 | User secrets | `.env` |
+| Razor Pages, `_Layout.cshtml` | a service with `@derive(spatter.Pages)`, and a function: see [Pages](pages.md) |
+| `wwwroot`, `asp-append-version` | `public`, `spatter.asset(..)` |
+| `UseExceptionHandler("/Error")` | a layer for `spatter.ErrorPage` |
 | `BackgroundService`, Hangfire | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
 | `ILogger` | `std.Log` |
 | Swagger or OpenAPI | `/docs` and `/openapi.json` |
@@ -111,6 +114,6 @@ You write SQL, and values in it are sent as parameters. See [Database](database.
 
 There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for registering and signing in into your app. It has no password reset, e-mail confirmation or lockout.
 
-### No pages yet
+### Pages are code
 
-Spatter only does APIs for now. Razor-style pages, forms, sessions and SignalR-style connections are planned for version 2.
+There are no `.cshtml` files. [Pages](pages.md) and layouts are functions that return HTML. Forms, sessions and SignalR-style connections are planned.

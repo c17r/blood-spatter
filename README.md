@@ -15,6 +15,7 @@ spatter dev                   # runs it, and restarts it whenever you save a fil
 - [Coming from ASP.NET](docs/coming-from-aspnet.md): what you know, and what it is called here
 - [Coming from Laravel](docs/coming-from-laravel.md), in PHP, and [from Laravel Rust](docs/coming-from-laravel-rust.md)
 - [Database](docs/database.md): tables, queries, transactions and PostgreSQL
+- [Pages](docs/pages.md): HTML, layouts, error pages and public files
 - [Background jobs](docs/jobs.md): work after the response, again when it fails, or on a schedule
 - [Running in production](docs/production.md): Docker, HTTPS, restarts and backups
 - [Reference](spatter/README.md): every feature and setting

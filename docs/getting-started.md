@@ -136,6 +136,7 @@ Users are optional. An app created without `--auth` knows nothing about them.
 ## Next
 
 - [Database](database.md): more about queries and migrations, and how to use PostgreSQL
+- [Pages](pages.md): HTML for people, with images and styles
 - [Background jobs](jobs.md): work after the response, or on a schedule
 - [Running in production](production.md)
 - [Reference](../spatter/README.md): sign-in, permissions, rate limits, CORS, API docs and every setting

@@ -59,6 +59,9 @@ pub struct Settings {
     /// Only set this when all requests come through that proxy.
     @config.Config(key: "limit.address_header")
     pub address_header: str = "",
+    /// The folder [[spatter.PublicFiles]] serves.
+    @config.Config(key: "public.folder")
+    pub public_folder: str = "public",
     /// Whether `/docs` and `/openapi.json` answer. Without this, only in development.
     @config.Config(key: "docs.enabled")
     pub docs_enabled: Option<bool> = .None,

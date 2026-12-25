@@ -33,7 +33,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 |---|---|
 | `spatter.RequestLog` | Logs each request and answers with `X-Request-Id`. Anything a handler logs through `std.Log` carries the same ID |
 | `spatter.SecurityHeaders` | Adds `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` unless the app set them |
-| `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457) |
+| `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457). Browsers get a [page](../docs/pages.md#errors) |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
 | `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
@@ -43,7 +43,7 @@ To leave one out, list the ones you want instead of `spatter.Defaults`, followed
 provide { spatter.Host, Todos.Memory, Todos.Http.App, spatter.Health, spatter.RequestLog, spatter.Base } { .. }
 ```
 
-`spatter.Base` is what spatter's own layers stand on, and holds the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
+`spatter.Base` is what spatter's own layers stand on, and holds the plain error page and the silent log that `spatter.Host` builds on. To send the log somewhere else, provide `std.sys.Host`, `spatter.ConsoleControl.None` and your own `std.Log` layer instead of `spatter.Host`.
 
 Requests that aren't valid HTTP, or whose body is too large, are refused before any layer sees them. They aren't logged and get a plain-text error.
 
@@ -252,6 +252,7 @@ Sources, where later ones win and every file is optional:
 | `docs.enabled` | in development | Whether `/docs` and `/openapi.json` answer |
 | `docs.title` | `API` | Name of the API in its docs |
 | `docs.version` | `1.0.0` | Version of the API in its docs |
+| `public.folder` | `public` | Folder that `spatter.PublicFiles` serves |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 
@@ -279,13 +280,17 @@ let shop = spatter.load<Shop>()?
 |---|---|
 | `spatter new my-shop` | Creates a todo API with SQLite, tests and a `Dockerfile` in the folder `my-shop` |
 | `spatter new my-shop --auth` | The same, with accounts |
-| `spatter dev` | Runs the app in this folder in development mode. Builds and restarts it when you save a `.blood` file or `package.lock`. For a `.toml` file or `.env` it only restarts, which is quicker |
+| `spatter dev` | Runs the app in this folder in development mode. Builds and restarts it when you save a `.blood` file or `package.lock`. For a `.toml` file or `.env` it only restarts, which is quicker. Pages in the browser refresh themselves |
 
 `spatter dev` watches the folder it runs in, except tests and folders whose name starts with a dot. It doesn't notice changes in packages elsewhere on your machine.
 
 ## Running in production
 
 See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS, run the app under something that restarts it, and set `server.workers` if the default number of requests at a time doesn't suit it.
+
+### Pages
+
+`@derive(spatter.Pages)` turns the functions of a service into HTML pages, and `spatter.PublicFiles` serves images, styles and scripts. See the [guide](../docs/pages.md).
 
 ### Background jobs
 

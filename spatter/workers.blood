@@ -52,12 +52,12 @@ priv fn close_handover(h: Handover) {
 }
 
 /// What one worker does until [[close_handover]].
-priv fn work(h: Handover) needs { http.App } {
+priv fn work(h: Handover) needs { http.App, AppState } {
     loop {
         let next = h.requests.recv() catch { std.sync.ChannelClosed { .. } => return }
         let Work { job, req } = move next
         // Fails when the caller has gone, and then nobody wants the answer.
-        let _ = job.complete(.Reply(http.App.handle(mut req)))
+        let _ = job.complete(outcome_of(with_refresh(http.App.handle(mut req))))
     }
 }
 
@@ -98,9 +98,9 @@ priv layer ToWorkers(h: Handover, room: u64): http.WorkerLane {
 
 /// Runs the connection loop on this thread, until `signals` has one and open requests are done.
 priv fn connect(h: Handover, room: u64, move server: http.BoundServer, signals: std.sys.SignalWatcher) needs {
-    http.App, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+    http.App, AppState, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { std.sys.IoError, http.RouteConflict } {
-    provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.PipeLane.None, ToWorkers(h, room) } {
+    provide { Streams, http.Ticker.None, http.SseHub.None, http.PipeLane.None, ToWorkers(h, room) } {
         server.run_on_signals(signals)?
     }
 }
@@ -113,8 +113,8 @@ priv struct JobOptions { priv workers: u64 = 0, priv shutdown_ms: u64 = 0 }
 /// Serves the app on `server` with `workers` workers, until `signals` has one. `room` is the most
 /// connections it accepts. Background jobs run next to that, on threads of their own.
 priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, room: u64, workers: u64, jobs: JobOptions) needs {
-    http.App, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
-    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
+    http.App, AppState, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError, http.RouteConflict } {
     let h = Handover { requests: std.sync.Channel.new<Work>(0), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None) }
     let jobs_here = open_room(spatter.Jobs.Handlers.kinds())

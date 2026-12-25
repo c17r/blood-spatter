@@ -2,7 +2,7 @@
 
 This guide says what you know from Laravel is called here, and where spatter differs. Coming from Laravel Rust? There is [a guide for that](coming-from-laravel-rust.md) too.
 
-Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing like Blade, mail, cache or sessions. Pages and sessions are planned for version 2.
+Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), with nothing like mail, cache or sessions. Forms and sessions are planned for version 2.
 
 | Laravel | Spatter |
 |---|---|
@@ -28,6 +28,9 @@ Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing li
 | `APP_KEY` | `AUTH__SECRET` |
 | Migrations | `sql.Migration`, run when the app starts |
 | Eloquent | SQL, with rows as structs |
+| Blade views and layouts | functions that return HTML: see [Pages](pages.md) |
+| `public/`, `Vite::asset(..)` | `public/`, `spatter.asset(..)`, without bundling |
+| `errors/404.blade.php` | a layer for `spatter.ErrorPage` |
 | A job class and `SendWelcome::dispatch($name)` | a function of a service with `@derive(spatter.Jobs)`, and `Emails.Queue.welcome(name)` |
 | `->delay(now()->addMinutes(10))` | `Emails.Queue.after(minutes: 10)` |
 | `$tries` | `@spatter.retry(times: 3)` |

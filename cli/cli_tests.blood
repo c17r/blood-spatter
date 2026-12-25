@@ -79,14 +79,15 @@ test "the app is built again for its code and settings, and nothing else" {
     }
 }
 
-test "the app runs in development mode unless told otherwise" {
+test "the app runs in development mode and refreshes pages unless told otherwise" {
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("HOME", "/home/ada")
-        assert app_environment() == ["HOME=/home/ada", "SPATTER_ENV=development"]
+        assert app_environment() == ["HOME=/home/ada", "SPATTER_ENV=development", "SPATTER_REFRESH=1"]
     }
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("SPATTER_ENV", "staging")
-        assert app_environment() == ["SPATTER_ENV=staging"]
+        std.sys.Env.TestControl.set("SPATTER_REFRESH", "0")
+        assert app_environment() == ["SPATTER_ENV=staging", "SPATTER_REFRESH=0"]
     }
 }
 

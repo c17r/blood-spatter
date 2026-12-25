@@ -1,0 +1,278 @@
+/// Tests for `pages.blood`, `files.blood` and `refresh.blood`, run in memory through `http.call`.
+namespace spatter
+
+priv const BROWSER: str = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n"
+
+@derive(spatter.Pages)
+priv service Store {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.get(path: "/hello/{name}")
+    fn hello(name: str) -> html.Html fails { std.NotFound }
+
+    @http.get(path: "/count/{n}")
+    fn count(n: u64) -> html.Html
+
+    @http.get(path: "/orders")
+    @spatter.auth
+    fn orders() -> html.Html
+
+    @http.get(path: "/busy")
+    @spatter.limit(per_minute: 1)
+    fn busy() -> html.Html
+
+    @http.get(path: "/kept")
+    fn kept() -> http.With<html.Html>
+
+    @http.get(path: "/old")
+    fn old() -> http.Response
+
+    @http.get(path: "/broken")
+    fn broken() -> http.Response
+}
+
+priv fn shop_layout(title: str, body: html.Html) -> html.Html needs { spatter.Assets } {
+    html"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head><title>$title</title><link rel="stylesheet" href="${spatter.asset("/site.css")}"></head>
+    <body>$body</body>
+    </html>
+    """
+}
+
+priv layer Store.Real: Store needs { spatter.Assets, spatter.User } {
+    fn home() -> html.Html { shop_layout("Shop", html"<h1>Shop</h1>") }
+    fn hello(name: str) -> html.Html fails { std.NotFound } {
+        if name == "nobody" { fail std.NotFound {} }
+        shop_layout("Hello", html"<p>Hello $name</p>")
+    }
+    fn count(n: u64) -> html.Html { html"<p>$n</p>" }
+    fn orders() -> html.Html { html"<p>Orders of ${spatter.User.name()}</p>" }
+    fn busy() -> html.Html { html"<p>in</p>" }
+    fn kept() -> http.With<html.Html> { http.With.ok<html.Html>(html"<p>kept</p>").with_header("Cache-Control", "max-age=60") }
+    fn old() -> http.Response { http.Response.status(303).with_header("Location", "/") }
+    fn broken() -> http.Response { http.Response.status(500) }
+}
+
+/// Something for programs next to the pages.
+@derive(spatter.Api)
+priv service ShopData {
+    @http.get(path: "/stock/{id}")
+    fn stock(id: u64) -> u64 fails { std.NotFound }
+}
+
+priv layer ShopData.Real: ShopData { fn stock(id: u64) -> u64 fails { std.NotFound } { fail std.NotFound {} } }
+
+priv layer OwnErrors: ErrorPage needs { ErrorPage } {
+    fn render(status: u16) -> html.Html { if status == 404 { html"<h1>We lost it</h1>" } else { ErrorPage.render(status) } }
+}
+
+priv bundle ShopApp = { Store.Real, Store.Http.App, spatter.PublicFiles, spatter.Auth.Test, spatter.RateLimit, spatter.Defaults }
+
+priv fn see(path: str, headers: str) -> http.Response needs { http.App } { http.call(.Get, path, headers, "") }
+
+test "a page is HTML, and values in it are escaped" {
+    provide { std.sys.MemFs(), ShopApp } {
+        let home = see("/", "")
+        assert home.status == 200 && home.content_type.starts_with("text/html")
+        assert body_of(home).contains("<h1>Shop</h1>")
+        assert body_of(see("/hello/%3Cb%3E", "")).contains("Hello &lt;b&gt;")
+    }
+}
+
+test "a page can set headers, or answer with something else" {
+    provide { std.sys.MemFs(), ShopApp } {
+        let kept = see("/kept", "")
+        assert kept.content_type.starts_with("text/html") && body_of(kept) == "<p>kept</p>"
+        assert kept.header("Cache-Control") == .Some("max-age=60")
+        assert see("/old", "").header("Location") == .Some("/")
+    }
+}
+
+test "errors of a page are pages" {
+    provide { std.sys.MemFs(), ShopApp } {
+        let expected: Vec<(str, u16, str)> = [
+            ("/hello/nobody", 404, "Page not found"), ("/count/x", 404, "Page not found"),
+            ("/orders", 401, "Sign in first"), ("/broken", 500, "Something went wrong"),
+        ]
+        for (path, status, text) in expected {
+            let res = see(path, "")
+            assert res.status == status && res.content_type.starts_with("text/html")
+            assert body_of(res).contains(text)
+            assert res.header("X-Spatter-Page") is .None
+        }
+        assert see("/orders", "").header("WWW-Authenticate") is .Some(_)
+        assert see("/busy", "").status == 200
+        let late = see("/busy", "")
+        assert late.status == 429 && late.header("Retry-After") is .Some(_) && body_of(late).contains("Too many requests")
+    }
+}
+
+test "an unknown address is a page for browsers only" {
+    provide { std.sys.MemFs(), ShopApp } {
+        assert body_of(see("/nowhere", BROWSER)).contains("Page not found")
+        assert see("/nowhere", "").content_type == "application/problem+json"
+        assert see("/nowhere", "").header("Vary") == .Some("Accept") && see("/nowhere", BROWSER).header("Vary") == .Some("Accept")
+    }
+}
+
+/// Pages with an API next to them, some of it for people who are signed in.
+@derive(spatter.Pages)
+priv service Whole {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.mount(path: "/api")
+    fn data(mut r: http.At<ShopData.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/private")
+    @spatter.auth
+    fn hidden(mut r: http.At<ShopData.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/shop")
+    fn shop(mut r: http.At<Store.Http.Routes>) -> http.Response
+}
+
+priv layer Whole.Real: Whole needs { ShopData, Store, spatter.User, spatter.Limits } {
+    fn home() -> html.Html { html"<p>home</p>" }
+    fn data(mut r: http.At<ShopData.Http.Routes>) -> http.Response { ShopData.Http.handle(mut r) }
+    fn hidden(mut r: http.At<ShopData.Http.Routes>) -> http.Response { ShopData.Http.handle(mut r) }
+    fn shop(mut r: http.At<Store.Http.Routes>) -> http.Response { Store.Http.handle(mut r) }
+}
+
+test "an API next to pages keeps answering JSON, also to a browser" {
+    provide { std.sys.MemFs(), ShopData.Real, Store.Real, Whole.Real, Whole.Http.App, spatter.PublicFiles, spatter.Auth.Test, spatter.RateLimit, spatter.Defaults } {
+        assert body_of(see("/", "")) == "<p>home</p>"
+        let missing = see("/api/stock/1", BROWSER)
+        assert missing.status == 404 && missing.content_type == "application/problem+json"
+        let refused = see("/private/stock/1", BROWSER)
+        assert refused.status == 401 && refused.content_type == "application/problem+json"
+        assert body_of(see("/shop/orders", "")).contains("Sign in first")
+        assert body_of(see("/shop/hello/ada", "")).contains("Hello ada")
+
+        AppState.configure(AppOptions { docs: true })
+        let described = body_of(see("/openapi.json", ""))
+        assert described.contains("/api/stock/{id}") && !described.contains("/shop") && !described.contains("orders")
+    }
+}
+
+test "error pages can be replaced" {
+    provide { std.sys.MemFs(), ShopApp, OwnErrors } {
+        assert body_of(see("/nowhere", BROWSER)) == "<h1>We lost it</h1>"
+        assert body_of(see("/broken", "")).contains("Something went wrong")
+    }
+}
+
+/// A public folder with something in it that isn't public.
+priv fn fill() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("public/css")?
+    std.sys.Fs.make_dir_all("public/.well-known")?
+    std.sys.Fs.make_dir_all("public/.git")?
+    for (path, text) in [
+        ("secret.txt", "secret"), ("public/.env", "secret"), ("public/.git/config", "secret"), ("public/site.css", "body {}"),
+        ("public/css/a b.css", "p {}"), ("public/.well-known/security.txt", "write us"), ("public/kept", "not me"),
+    ] { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+}
+
+test "public files are served, and nothing else is" {
+    provide { std.sys.MemFs(), ShopApp } {
+        fill()?
+        let css = see("/site.css", "")
+        assert css.status == 200 && css.content_type.starts_with("text/css") && body_of(css) == "body {}"
+        assert body_of(see("/css/a%20b.css", "")) == "p {}"
+        assert body_of(see("/.well-known/security.txt", "")) == "write us"
+        for path in ["/.env", "/.git/config", "/%2eenv", "/../secret.txt", "/%2e%2e/secret.txt", "/css/..%2f..%2fsecret.txt", "/css/%2e%2e/%2e%2e/secret.txt", "/css", "/css/", "/site.css/", "//site.css", "/site.css%00"] {
+            let res = see(path, "")
+            assert res.status >= 400
+            assert !body_of(res).contains("secret")
+        }
+        assert body_of(see("/kept", "")) == "<p>kept</p>"
+        assert http.call(.Post, "/site.css").status == 404
+        assert http.call(.Head, "/site.css").status == 200
+    }
+}
+
+test "browsers keep a file under its versioned address only" {
+    provide { std.sys.MemFs(), ShopApp } {
+        fill()?
+        let before = spatter.asset("/site.css")
+        assert before.starts_with("/site.css?v=")
+        assert body_of(see("/", "")).contains("href=\"$before\"")
+        assert see(before, "").header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert see("/site.css", "").header("Cache-Control") == .Some("no-cache")
+        assert see("/site.css?v=old", "").header("Cache-Control") == .Some("no-cache")
+
+        let tag = see("/site.css", "").header("ETag") ?? ""
+        assert see("/site.css", "If-None-Match: $tag\r\n").status == 304
+
+        std.sys.Fs.write("public/site.css", std.bytes.of_str("body { color: red }"))?
+        assert spatter.asset("/site.css") != before
+        assert spatter.asset("/missing.css") == "/missing.css"
+        assert spatter.asset("/.env") == "/.env"
+    }
+}
+
+test "pages reload themselves only when asked to" {
+    provide { std.sys.MemFs(), AppState.Memory } {
+        fill()?
+        let page = html"<html><body><p>${"</body>"}</p></body></html>"
+        assert body_of(with_refresh(http.Response.html(200, page.clone()))) == page.as_str()
+        AppState.configure(AppOptions { refresh: "7" })
+        assert body_of(with_refresh(http.Response.html(200, page.clone()))).ends_with("<script src=\"/spatter-dev/refresh.js?app=7\"></script></body></html>")
+        assert body_of(with_refresh(http.Response.ok("</body>"))) == "</body>"
+
+        let before = stamp_of("public")
+        assert stamp_of("public") == before
+        std.sys.Fs.write("public/site.css", std.bytes.of_str("p { color: red }"))?
+        assert stamp_of("public") != before
+        assert stamp_of("missing") != before
+    }
+}
+
+/// Everything that is sent for `res`, or `None` when it breaks off.
+priv fn receive(res: http.Response) -> Option<Vec<u8>> needs { AppState, std.sys.Fs } {
+    let id = stream_of(res)?
+    let all = std.bytes.Bytes.new()
+    loop {
+        match next_piece(id, 5, mut all) { .More => {}, .Done => return .Some(all.view_of().to_vec()), .Wait | .Abort => return .None }
+    }
+}
+
+test "a large file is sent in pieces" {
+    provide { std.sys.MemFs(), ShopApp } {
+        std.sys.Fs.make_dir_all("public")?
+        let text = "0123456789".repeat(200000)
+        std.sys.Fs.write("public/film.mp4", std.bytes.of_str(text))?
+        let res = see("/film.mp4", "")
+        assert res.status == 200 && res.content_type == "video/mp4" && res.body.len() == 2000000
+        assert receive(res) == .Some(std.bytes.of_str(text))
+        // It is forgotten once it was sent.
+        assert receive(res) is .None
+
+        let part = see("/film.mp4", "Range: bytes=5-1500004\r\n")
+        assert part.status == 206 && part.header("Content-Range") == .Some("bytes 5-1500004/2000000")
+        assert receive(part) == .Some(std.bytes.of_str(text[5..1500005]))
+
+        let .Pull { head, .. } = outcome_of(see("/film.mp4", "")) else { assert false; return }
+        assert head.status == 200 && head.headers.get("ETag") is .Some(_) && head.headers.get(STREAM_MARK) is .None
+    }
+}
+
+test "a file that changes or whose reader leaves is not sent to the end" {
+    provide { std.sys.MemFs(), ShopApp } {
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.Fs.write("public/film.mp4", std.bytes.of_str("0123456789".repeat(200000)))?
+        let res = see("/film.mp4", "")
+        let out = std.bytes.Bytes.new()
+        assert next_piece(stream_of(res) ?? 0, 5, mut out) is .More
+        std.sys.Fs.write("public/film.mp4", std.bytes.of_str("9876543210".repeat(210000)))?
+        assert next_piece(stream_of(res) ?? 0, 5, mut out) is .Abort
+
+        let left = stream_of(see("/film.mp4", "")) ?? 0
+        assert next_piece(left, 5, mut out) is .More
+        AppState.hung_up(5)
+        assert AppState.sending(left) is .None
+    }
+}

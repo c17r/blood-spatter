@@ -99,18 +99,21 @@ priv enum Next {
 }
 
 /// The environment of this command, with the app in development mode unless something else was
-/// asked for.
+/// asked for. Its pages reload themselves, unless `SPATTER_REFRESH` is `0`.
 priv fn app_environment() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let named = false
+    let refresh = false
     for (name, value) in std.sys.Env.vars() {
         if name == "SPATTER_ENV" && value != "" { named = true }
+        if name == "SPATTER_REFRESH" { refresh = true }
         out.push("$name=$value")
     }
     if !named {
         out.retain({ entry => entry != "SPATTER_ENV=" })
         out.push("SPATTER_ENV=development")
     }
+    if !refresh { out.push("SPATTER_REFRESH=1") }
     out
 }
 

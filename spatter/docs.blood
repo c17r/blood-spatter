@@ -73,6 +73,9 @@ pub fn spatter.internal.details(
     })
 }
 
+/// [[spatter.internal.details]] of an endpoint that the docs leave out.
+pub fn spatter.internal.hidden() -> str { spatter.internal.details("", "", "", false, [], false, 0, true, [], "none", "", [], []) }
+
 /// Adds a rule that has no text a derive could read to `schema`: the lengths it accepts, for a
 /// text, and otherwise only that there is one. `B` is the type without the rule.
 pub fn spatter.internal.ruled<B: std.Json>(schema: str, holds: fn(B) -> bool) -> str {

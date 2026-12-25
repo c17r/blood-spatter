@@ -1,0 +1,284 @@
+/// Pages: services that answer with HTML, and what people see when something goes wrong.
+///
+/// Covers [[spatter.Pages]], [[ErrorPage]].
+namespace spatter
+
+/// Turns a `service` into pages for people. For `service Site` it generates `Site.Http.App`, the
+/// layer that answers requests.
+///
+/// Its functions return `html.Html`, or `http.Response` for anything else, such as a redirect.
+/// Routes, [[auth]] and [[limit]] work as in [[spatter.Api]]. An error becomes an [[ErrorPage]]
+/// instead of JSON, and pages aren't in the API docs. `outputs` and `uses` follow those of
+/// [[spatter.Api]].
+@deriver(
+    spatter.derive_pages,
+    attr_owner: spatter.validation,
+    outputs: [
+        "struct {T}.Http",
+        "struct {T}.Http.Routes",
+        "enum {T}.Http.Route",
+        "struct {T}.Http.Url",
+        "fn {T}.Http.Routes.register",
+        "impl http.ApiTable for {T}.Http.Routes",
+        "fn {T}.Http.Url.of",
+        "fn {T}.Http.contract",
+        "fn {T}.Http.handle",
+        "layer {T}.Http.App",
+        "fn {T}.Http.Url.{op}",
+    ],
+    uses: [
+        http.Api,
+        http.get,
+        http.post,
+        http.put,
+        http.patch,
+        http.delete,
+        http.head,
+        http.options,
+        http.query,
+        http.connect,
+        http.trace,
+        http.mount,
+        http.query_params,
+        http.query_struct,
+        http.last_wins,
+        http.headers,
+        http.cookies,
+        http.body,
+        http.form,
+        http.raw_body,
+        http.request,
+        http.ApiTable,
+        http.ApiContract,
+        http.EndpointContract,
+        http.ParamContract,
+        http.ParamIn,
+        http.internal.ParamMode,
+        http.internal.PathMode,
+        http.App,
+        http.At,
+        http.Response,
+        http.Answered,
+        http.RouterBuilder,
+        http.RouteKind,
+        http.ParamEncoding,
+        http.BodyPlan,
+        http.Method,
+        std.Vec,
+        http.internal.query_write_req,
+        http.internal.query_write_opt,
+        http.internal.query_write_vec,
+        http.internal.u32_sat_add,
+        http.internal.u8_sat_add,
+        http.internal.current_param_count,
+        http.internal.require_zero_params,
+        http.internal.register_leaf,
+        http.internal.register_mount,
+        http.internal.layout_mount,
+        http.internal.new_params,
+        http.internal.new_errors,
+        http.internal.push_endpoint,
+        http.internal.push_param,
+        http.internal.push_error,
+        http.internal.mount_endpoints,
+        http.internal.make_contract,
+        http.internal.make_endpoint,
+        http.internal.make_param,
+        http.internal.opt_u64,
+        http.internal.url_new,
+        http.internal.url_lit,
+        http.internal.url_param,
+        http.internal.url_wildcard,
+        http.internal.url_query_struct,
+        http.internal.url_append_query,
+        http.internal.url_join,
+        http.internal.url_join_mount,
+        http.internal.unmatched,
+        http.internal.match_offset,
+        http.internal.in_range,
+        http.internal.take_at,
+        http.internal.unpack_at,
+        http.internal.into_request,
+        http.internal.swap_table,
+        http.internal.req_head,
+        http.internal.req_body_bytes,
+        http.internal.path_param,
+        http.internal.query_pairs,
+        http.internal.query_req,
+        http.internal.query_opt,
+        http.internal.query_vec,
+        http.internal.query_struct,
+        http.internal.header_req,
+        http.internal.header_opt,
+        http.internal.cookie_req,
+        http.internal.cookie_opt,
+        http.internal.body_json,
+        http.internal.body_form,
+        http.internal.body_raw_vec,
+        http.internal.response_empty,
+        http.internal.response_text,
+        http.internal.response_bytes,
+        http.internal.response_json,
+        http.internal.with_empty,
+        http.internal.with_text,
+        http.internal.with_bytes,
+        http.internal.with_json,
+        http.internal.error_response,
+        http.Call,
+        http.ClientRequest,
+        http.ClientResponse,
+        http.internal.client_mount_base,
+        http.internal.client_request,
+        http.internal.client_header_req,
+        http.internal.client_header_opt,
+        http.internal.client_cookie_req,
+        http.internal.client_cookie_opt,
+        http.internal.client_body_json,
+        http.internal.client_body_form,
+        http.internal.client_body_slice,
+        http.internal.client_body_vec,
+        http.internal.client_send,
+        http.internal.client_recv_empty,
+        http.internal.client_recv_text,
+        http.internal.client_recv_bytes,
+        http.internal.client_recv_json,
+        http.internal.client_recv_with_empty,
+        http.internal.client_recv_with_text,
+        http.internal.client_recv_with_bytes,
+        http.internal.client_recv_with_json,
+        html.Html,
+        spatter.User,
+        spatter.Limits,
+        spatter.auth,
+        spatter.limit,
+        spatter.docs,
+        spatter.internal.asks_description,
+        spatter.internal.choices,
+        spatter.internal.describe,
+        spatter.internal.describing,
+        spatter.internal.details,
+        spatter.internal.enum_type,
+        spatter.internal.forbidden,
+        spatter.internal.hidden,
+        spatter.internal.input,
+        spatter.internal.object_type,
+        spatter.internal.ruled,
+        spatter.internal.status_of,
+        spatter.internal.with_details,
+        spatter.internal.over_limit,
+        spatter.internal.unauthorized,
+        std.Option,
+        std.json.Cursor,
+        spatter.Invalid,
+        spatter.internal.Element,
+        spatter.internal.Expected,
+        spatter.internal.anything,
+        spatter.internal.child,
+        spatter.internal.cursor,
+        spatter.internal.decode,
+        spatter.internal.element_path,
+        spatter.internal.element_value,
+        spatter.internal.elements,
+        spatter.internal.field,
+        spatter.internal.gather,
+        spatter.internal.key,
+        spatter.internal.object,
+        spatter.internal.page_answer,
+        spatter.internal.page_refusal,
+        spatter.internal.page_response,
+        spatter.internal.page_with,
+        spatter.internal.path,
+        spatter.internal.register_endpoint,
+        spatter.internal.refuse,
+    ],
+)
+pub trait spatter.Pages {}
+
+/// The page people see in place of an error, such as an address that doesn't exist.
+///
+/// [[spatter.Defaults]] has a plain one. To have your own, list a layer that `needs` the one below:
+///
+///     layer Site.Errors: spatter.ErrorPage needs { spatter.ErrorPage } {
+///         fn render(status: u16) -> html.Html {
+///             if status == 404 { layout("Not found", html"<h1>Nothing here</h1>") } else { spatter.ErrorPage.render(status) }
+///         }
+///     }
+///
+/// Endpoints of [[spatter.Api]] keep answering errors with JSON.
+pub service ErrorPage {
+    /// The whole page for `status`, which is 400 or more.
+    fn render(status: u16) -> html.Html
+}
+
+/// What to tell people about `status`: a title and a sentence.
+priv fn error_words(status: u16) -> (str, str) {
+    match status {
+        400 => ("Bad request", "The app didn't understand this request."),
+        401 => ("Sign in first", "Only people who are signed in can see this page."),
+        403 => ("Not allowed", "You don't have access to this page."),
+        404 => ("Page not found", "There is nothing at this address."),
+        405 => ("Not possible here", "This address doesn't take this kind of request."),
+        429 => ("Too many requests", "Please wait a moment and try again."),
+        s => if s >= 500 { ("Something went wrong", "It's not your fault. Please try again later.") } else { (http.reason(s), "The app couldn't do this.") },
+    }
+}
+
+/// A plain page that looks fine in light and dark.
+pub layer ErrorPage.Plain: ErrorPage {
+    fn render(status: u16) -> html.Html {
+        let (title, text) = error_words(status)
+        html"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$title</title>
+        <style>
+        :root { color-scheme: light dark; }
+        body { font: 1.1rem/1.5 system-ui, sans-serif; max-width: 32rem; margin: 20vh auto 0; padding: 0 1.5rem; }
+        h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+        </style>
+        </head>
+        <body><h1>$title</h1><p>$text</p></body>
+        </html>
+        """
+    }
+}
+
+/// Marks an error of a page on its way to [[ProblemErrors]].
+priv const PAGE_MARK: str = "X-Spatter-Page"
+
+priv fn is_html(res: http.Response) -> bool { std.text.lower(res.content_type).starts_with("text/html") }
+
+pub fn spatter.internal.page_response(status: u16, move page: html.Html) -> http.Response { http.Response.html(status, move page) }
+
+pub fn spatter.internal.page_with(move page: http.With<html.Html>) -> http.Response {
+    try {
+        let (status, headers, body) = page.into_parts()?
+        http.With.apply_headers(headers, http.Response.html(status, move body))?
+    } catch { e => http.Response.status_problem_of<http.InvalidHeader>(e) }
+}
+
+/// The answer of a page. An error gets marked, so that people see it as a page.
+pub fn spatter.internal.page_answer(move res: http.Response) -> http.Response {
+    if res.status < 400 || is_html(res) { res } else { res.with_header(PAGE_MARK, "1") }
+}
+
+/// [[spatter.internal.page_answer]] for a check in front of a page.
+pub fn spatter.internal.page_refusal(move res: Option<http.Response>) -> Option<http.Response> {
+    match move res { .Some(no) => .Some(spatter.internal.page_answer(move no)), .None => .None }
+}
+
+/// `headers` without those called `name`.
+priv fn without_header(headers: str, name: str) -> str {
+    let out = ""
+    for line in headers.split("\r\n") {
+        if line == "" || std.text.lower(line).starts_with("${std.text.lower(name)}:") { continue }
+        out.push("$line\r\n")
+    }
+    out
+}
+
+/// Whether whoever sent `req` wants to look at the answer, as browsers do when someone opens an address.
+priv fn wants_page(req: http.Request) -> bool { std.text.lower(req.header("Accept") ?? "").contains("text/html") }
