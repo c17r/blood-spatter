@@ -1,0 +1,24 @@
+/// Settings and startup.
+namespace starter_plain
+
+/// The app's own settings. They come from `app.toml` and the environment, like spatter's.
+@derive(config.Config)
+pub struct Settings {
+    /// Where the database file is.
+    @config.Config(key: "database.path")
+    pub database: str = "starter_plain.db",
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Error } {
+    provide { std.sys.Host } {
+        let settings = spatter.load<Settings>()?
+        // The last layer listed sees a request first.
+        provide {
+            spatter.Host, sql.sqlite.Open(settings.database, .{}),
+            Todos.Database, Todos.App, spatter.Defaults
+        } {
+            sql.migrate(migrations())?
+            spatter.run()?
+        }
+    }
+}

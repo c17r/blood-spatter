@@ -1,0 +1,62 @@
+/// Each test runs the whole app in memory, with a database of its own.
+/// `spatter.Auth.Test` signs people in without a secret.
+namespace starter_auth
+
+priv bundle TestApp = {
+    Users.Database, Todos.Database, Api.Live, Api.App,
+    spatter.RateLimit, spatter.Auth.Test, spatter.Defaults
+}
+
+priv const JSON: str = "Content-Type: application/json\r\n"
+
+priv fn text_of(answer: http.Response) -> str { std.bytes.to_str(answer.body.as_bytes()) ?? "" }
+
+priv fn register(name: str) -> u16 needs { http.App } {
+    http.call(.Post, "/users/register", JSON, "{\"name\":\"$name\",\"password\":\"correct horse\"}").status
+}
+
+test "an account can be made, left and entered again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()), TestApp } {
+        assert http.call(.Get, "/users/me").status == 401
+        assert register("ada") == 201
+        assert text_of(http.call(.Get, "/users/me")) == r#"{"name":"ada"}"#
+
+        assert http.call(.Post, "/users/logout").status == 204
+        assert http.call(.Get, "/users/me").status == 401
+
+        assert http.call(.Post, "/users/login", JSON, r#"{"name":"ada","password":"wrong horse"}"#).status == 401
+        assert http.call(.Post, "/users/login", JSON, r#"{"name":"bob","password":"correct horse"}"#).status == 401
+        assert http.call(.Post, "/users/login", JSON, r#"{"name":"ada","password":"correct horse"}"#).status == 200
+        assert http.call(.Get, "/users/me").status == 200
+    }
+}
+
+test "a name can be taken once, and a password can't be short" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()), TestApp } {
+        assert register("ada") == 201
+        assert register("Ada") == 409
+        let short = http.call(.Post, "/users/register", JSON, r#"{"name":"bob","password":"short"}"#)
+        assert short.status == 422
+        assert text_of(short).contains(r#""password":["must be 8 to 200 characters"]"#)
+    }
+}
+
+test "everyone has todos of their own" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()), TestApp } {
+        assert http.call(.Get, "/todos").status == 401
+
+        assert register("ada") == 201
+        assert http.call(.Post, "/todos", JSON, r#"{"title":"milk"}"#).status == 201
+        assert http.call(.Put, "/todos/1", JSON, r#"{"title":"oat milk","done":true}"#).status == 200
+        assert text_of(http.call(.Get, "/todos")) == r#"[{"id":1,"title":"oat milk","done":true}]"#
+
+        assert register("bob") == 201
+        assert text_of(http.call(.Get, "/todos")) == "[]"
+        assert http.call(.Get, "/todos/1").status == 404
+        assert http.call(.Put, "/todos/1", JSON, r#"{"title":"mine now","done":true}"#).status == 404
+        assert http.call(.Delete, "/todos/1").status == 404
+
+        spatter.Auth.sign_in("ada", [])
+        assert http.call(.Delete, "/todos/1").status == 204
+    }
+}

@@ -1,0 +1,57 @@
+/// The `spatter` command.
+namespace spatter_cli
+
+/// Creates web apps with spatter, and runs them while you work on them.
+@derive(cli.Command)
+@cli.Command(name: "spatter", about: "Creates web apps with spatter, and runs them while you work on them")
+priv enum Command {
+    @cli.Command(help: "Create an app: a small todo API with a database and tests")
+    New {
+        @cli.Command(positional: true, value_name: "NAME", help: "Name of the app and its folder")
+        name: str,
+        @cli.Command(help: "Add accounts: registering, signing in and out")
+        auth: bool,
+    },
+    @cli.Command(help: "Run the app in this folder in development mode, and restart it whenever you save a file")
+    Dev,
+}
+
+/// Something to tell the user before giving up.
+@derive(Eq, Show)
+priv struct Problem { text: str }
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+}
+
+/// Runs `blood` with `args` in `folder`, showing what it says. Returns whether it succeeded.
+priv fn blood(args: Vec<str>, folder: str) -> bool needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.Command {
+        program: "blood", args: args.clone(), cwd: folder.clone(), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+    }
+    let ended = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Problem { text: "could not find 'blood'. Is it installed, and in your PATH?" },
+        std.sys.IoError { kind, .. } => fail Problem { text: "could not run 'blood': ${kind.message()}" },
+    }
+    ended.status is .Code { code: 0 }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let code = cli.run_as<Command>("spatter", VERSION, { command =>
+            try {
+                match command {
+                    .New { name, auth } => create(name, auth)?,
+                    .Dev => develop()?,
+                }
+                0
+            } catch {
+                Problem { text } => {
+                    std.sys.Stdio.eprintln("spatter: $text")
+                    1
+                }
+            }
+        })
+        std.sys.Process.exit(code)
+    }
+}

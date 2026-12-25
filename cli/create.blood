@@ -1,0 +1,115 @@
+/// `spatter new`: writes a new app.
+namespace spatter_cli
+
+/// The release of spatter that new apps use, which is the one this command came with.
+priv const VERSION: str = "0.1.0"
+
+@derive(Eq)
+priv struct File { path: str, text: str }
+
+/// Names that already mean something in a new app, or in Blood.
+priv const TAKEN: [str; 48] = [
+    "as", "break", "bundle", "catch", "config", "const", "continue", "crate", "defer", "derive", "else", "enum",
+    "errdefer", "extern", "fail", "fails", "false", "fn", "for", "from", "http", "if", "impl", "in",
+    "layer", "let", "linear", "log", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide",
+    "pub", "return", "self", "service", "spatter", "sql", "std", "struct", "test", "trait", "true", "try",
+]
+
+/// What is wrong with `name` as the name of an app, or `None`.
+priv fn name_problem(name: str) -> Option<str> {
+    let rule = "Use lowercase letters, digits, - and _, starting with a letter"
+    if name.is_empty() || name.len() > 60 { return .Some("the name must be 1 to 60 characters") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        let rest = (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !letter && !(rest && i > 0) { return .Some("'$name' can't be the name of an app. $rule") }
+    }
+    for word in TAKEN {
+        if word == name { return .Some("'$name' already means something in Blood or in a new app. Choose another name") }
+    }
+    .None
+}
+
+/// The package name of an app: Blood doesn't allow `-` in one.
+priv fn package_name(name: str) -> str { name.replace("-", "_") }
+
+priv fn package_file(package: str) -> str {
+    let text = r##"Package {
+    name: "APP"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "APP.main"
+    deps: [
+        Dep { name: "spatter", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "vVERSION", path: "spatter" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // What the packages above may let their own packages do.
+    grants: [
+        Grant { via: ["spatter", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+"##
+    text.replace("APP", package).replace("VERSION", VERSION)
+}
+
+/// Every file of a new app. `secret` signs its cookies, and is only used with `auth`.
+priv fn app_files(name: str, auth: bool, secret: str) -> Vec<File> {
+    let package = package_name(name)
+    let out: Vec<File> = [File { path: "package.blood", text: package_file(package) }]
+    let files = shared_files()
+    for f in if auth { auth_files() } else { plain_files() } { files.push(f.clone()) }
+    for f in files {
+        // Each starter has a name of its own, because all of them are packages in one repository.
+        let text = f.text.replace("starter_app", package).replace("starter_plain", package).replace("starter_auth", package)
+        out.push(File { path: f.path.clone(), text })
+    }
+    if auth { out.push(File { path: ".env", text: "AUTH__SECRET=$secret\n" }) }
+    out
+}
+
+/// Writes the files into a new folder `name`. Fails when there is something with that name.
+priv fn write_app(name: str, auth: bool) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if name_problem(name) is .Some(problem) { fail Problem { text: problem } }
+    let taken = std.sys.Fs.exists(name) catch { e => fail unwritable(name, e) }
+    if taken { fail Problem { text: "there already is a '$name' here" } }
+    let secret = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "the system gave no random bytes for a secret" } }
+    std.sys.Fs.make_dir_all(name) catch { e => fail unwritable(name, e) }
+    for f in app_files(name, auth, std.enc.hex_str(secret)) {
+        let path = std.path.join(name, f.path)
+        // Like any other file, except for the secret, which is only for whoever made the app.
+        let mode: u32 = if f.path == ".env" { 0o600 } else { 0o644 }
+        write_new(path, f.text, mode) catch { e => fail unwritable(path, e) }
+    }
+}
+
+priv fn write_new(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+}
+
+priv fn unwritable(path: str, error: std.sys.IoError) -> Problem {
+    Problem { text: "could not write $path: ${error.kind.message()}" }
+}
+
+/// Runs `spatter new`.
+priv fn create(name: str, auth: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    write_app(name, auth)?
+    say("Created $name. Fetching its packages...")
+    let fetched = blood(["pkg", "lock"], name) catch { p => fail Problem { text: "${p.text} The app is there. Once you have Blood, run 'blood pkg lock' in $name" } }
+    if !fetched {
+        fail Problem { text: "the app is there, but its packages could not be fetched. To try again, run 'blood pkg lock' in $name" }
+    }
+    say("")
+    say("  cd $name")
+    say("  spatter dev    run it, and restart it whenever you save a file")
+    say("  blood test     run the tests")
+}

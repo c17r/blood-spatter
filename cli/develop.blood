@@ -1,0 +1,197 @@
+/// `spatter dev`: runs the app, and builds and restarts it when a file changes.
+namespace spatter_cli
+
+/// How often to look for changes. Looking costs one `stat` per source file.
+priv const LOOK_EVERY: u64 = 100000000
+/// How long an app may take to stop. Its own limit for open requests is 5 seconds.
+priv const STOP_WITHIN: u64 = 7000000000
+
+/// A file, and what changes about it when it is saved.
+@derive(Eq)
+priv struct Seen { path: str, modified: i64, len: u64 }
+
+/// Whether the app depends on this file. Tests aren't part of it.
+priv fn matters(name: str) -> bool {
+    if name == ".env" || name == "package.lock" || name.ends_with(".toml") { return true }
+    name.ends_with(".blood") && !name.ends_with("_tests.blood")
+}
+
+/// The files the app is made of, as they are now. A folder or file that can't be read, for example
+/// because it was just removed, counts as gone.
+priv fn look(folder: str) -> Vec<Seen> needs { std.sys.Fs } {
+    let out: Vec<Seen> = []
+    let folders: Vec<str> = [folder.clone()]
+    let next = 0
+    while next < folders.len() {
+        let at = folders[next].clone()
+        next = next + 1
+        let entries = std.sys.Fs.list(at) ?? []
+        for e in entries {
+            let path = std.path.join(at, e.name)
+            if e.kind is .Dir {
+                if !e.name.starts_with(".") { folders.push(path) }
+            } else if matters(e.name) {
+                let stat = std.sys.Fs.stat(path) catch { _ => continue }
+                out.push(Seen { path, modified: stat.modified.ns, len: stat.len })
+            }
+        }
+    }
+    out.sort_by({ a, b => a.path.cmp(b.path) })
+    out
+}
+
+/// Builds the app and runs it, until Ctrl-C.
+///
+/// The app that runs is never overwritten: there are two places for a build, and the next one goes
+/// where the running one isn't. A build that fails changes nothing.
+priv fn develop() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Problem } {
+    if !(std.sys.Fs.exists("package.blood") ?? false) {
+        fail Problem { text: "there is no package.blood here. Run this in the folder of your app" }
+    }
+    std.sys.Fs.make_dir_all(BUILDS) catch { e => fail unwritable(BUILDS, e) }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail Problem { text: "could not listen for Ctrl-C" } }
+    defer signals.close() ?? ()
+    // Someone who just cloned the app has none of its packages. This takes no time when they are there.
+    let has_lock = std.sys.Fs.exists("package.lock") ?? false
+    if !blood(["pkg", if has_lock { "fetch" } else { "lock" }], ".")? { fail Problem { text: "the packages of the app could not be fetched" } }
+    let seen = look(".")
+    let build: u64 = 0
+    let built = build_app(build)?
+    loop {
+        let next = if built { run_app(program(build), mut seen, signals, build + 1)? } else { wait_for_change(mut seen, signals) }
+        match next {
+            .Quit => return,
+            .Newer => { build = build + 1 },
+            // The same program again, unless there is none that works.
+            .Settings if built => {},
+            .Settings | .Code => {
+                built = build_app(build + 1)?
+                if built { build = build + 1 }
+            },
+        }
+    }
+}
+
+priv const BUILDS: str = ".blood/spatter"
+
+/// Where build number `build` goes.
+priv fn program(build: u64) -> str { "$BUILDS/app-${build % 2}" }
+
+/// Builds the app, and says so. What is wrong with it comes from Blood itself.
+priv fn build_app(build: u64) -> bool needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    note("building...")
+    blood(["build", "--dev", "-o", program(build)], ".")?
+}
+
+priv fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("spatter: $text") }
+
+/// What to do next.
+@derive(Eq, Copy)
+priv enum Next {
+    /// Someone pressed Ctrl-C.
+    Quit,
+    /// There is a newer build to run.
+    Newer,
+    /// Only settings changed. They don't need a build.
+    Settings,
+    /// Code changed, and nothing is running.
+    Code,
+}
+
+/// The environment of this command, with the app in development mode unless something else was
+/// asked for.
+priv fn app_environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let named = false
+    for (name, value) in std.sys.Env.vars() {
+        if name == "SPATTER_ENV" && value != "" { named = true }
+        out.push("$name=$value")
+    }
+    if !named {
+        out.retain({ entry => entry != "SPATTER_ENV=" })
+        out.push("SPATTER_ENV=development")
+    }
+    out
+}
+
+/// Whether the app reads this file when it starts, and Blood doesn't need it.
+priv fn is_setting(path: str) -> bool { path.ends_with(".toml") || path.ends_with(".env") }
+
+priv fn code_of(files: Vec<Seen>) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for f in files { if !is_setting(f.path) { out.push(f.clone()) } }
+    out
+}
+
+/// What changed since `seen`, which is brought up to date: `Code`, `Settings` or nothing. Waits
+/// until nothing changes anymore, because editors and git write several files in a row.
+priv fn changed(mut seen: Vec<Seen>) -> Option<Next> needs { std.sys.Clock, std.sys.Fs } {
+    let now = look(".")
+    if now == seen { return .None }
+    loop {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let later = look(".")
+        let settled = later == now
+        now = later
+        if settled { break }
+    }
+    let next = if code_of(now) == code_of(seen) { Next.Settings } else { Next.Code }
+    seen = now
+    .Some(next)
+}
+
+/// Waits for a change or Ctrl-C, when there is nothing to run.
+priv fn wait_for_change(mut seen: Vec<Seen>, signals: std.sys.SignalWatcher) -> Next needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    note("waiting for a change")
+    loop {
+        if (std.sys.Signals.wait(signals, .Some(LOOK_EVERY)) ?? .None) is .Some(_) { return .Quit }
+        if changed(mut seen) is .Some(next) { return next }
+    }
+}
+
+/// Runs `path` until there is a newer build that works, Ctrl-C, or the app stops by itself.
+priv fn run_app(path: str, mut seen: Vec<Seen>, signals: std.sys.SignalWatcher, next_build: u64) -> Next
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Problem }
+{
+    let command = std.sys.Command {
+        program: path.clone(), args: [], cwd: "", env: .Some(app_environment()),
+        stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let app = std.sys.spawn_io(command, options) catch { e => fail Problem { text: "could not start the app: ${e.kind.message()}" } }
+    loop {
+        if (std.sys.Signals.wait(signals, .Some(LOOK_EVERY)) ?? .None) is .Some(_) {
+            stop(move app)
+            return .Quit
+        }
+        if (app.try_wait() ?? .None) is .Some(_) {
+            app.abort()
+            note("the app stopped")
+            return wait_for_change(mut seen, signals)
+        }
+        let change = changed(mut seen)
+        if change is .Some(.Settings) {
+            note("the settings changed, restarting")
+            stop(move app)
+            return .Settings
+        }
+        if change is .Some(_) {
+            let built = build_app(next_build) catch { p => { stop(move app); fail p } }
+            if built {
+                stop(move app)
+                return .Newer
+            }
+            note("the last version that worked is still running")
+        }
+    }
+}
+
+/// Asks the app to stop, so that it can finish what it is doing, and ends it if it doesn't.
+priv fn stop(move app: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.Process.kill(app.pid().to_u64(), 15) ?? ()
+    let _ = app.wait_within(STOP_WITHIN) ?? .None
+    app.abort()
+}

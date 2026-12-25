@@ -19,7 +19,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 }
 ```
 
-The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
+The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood). New to spatter? Read [Getting started](../docs/getting-started.md) first. This page is the reference.
 
 - **`spatter.Api`** generates `Todos.App`, which answers requests, and `Todos.Client`, a typed client. Routes use Blood's own `@http.*` attributes. `@http.api(prefix: "/api")` on the service goes in front of all of them.
 - **`spatter.Host`** is the machine the app runs on: files, network, clock and a log on stderr. Tests leave it out.
@@ -269,8 +269,18 @@ struct Shop {
 let shop = spatter.load<Shop>()?
 ```
 
+`spatter.load` explains every problem with the settings on stderr before it fails.
+
+## The `spatter` command
+
+| Command | What it does |
+|---|---|
+| `spatter new my-shop` | Creates a todo API with SQLite, tests and a `Dockerfile` in the folder `my-shop` |
+| `spatter new my-shop --auth` | The same, with accounts |
+| `spatter dev` | Runs the app in this folder in development mode. Builds and restarts it when you save a `.blood` file or `package.lock`. For a `.toml` file or `.env` it only restarts, which is quicker |
+
+`spatter dev` watches the folder it runs in, except tests and folders whose name starts with a dot. It doesn't notice changes in packages elsewhere on your machine.
+
 ## Running in production
 
-- Put a proxy such as Caddy or nginx in front for HTTPS.
-- Requests are handled one at a time, so one slow handler holds up everyone. Keep them short.
-- Run it under something that restarts it. A bug such as an out-of-range index ends the whole process.
+See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS, run the app under something that restarts it, and keep handlers short, because requests are handled one at a time.

@@ -1,0 +1,82 @@
+/// Accounts: registering, signing in and out.
+namespace starter_auth
+
+pub type UserName = str where self.len() > 0 && self.len() <= 40
+/// The upper limit keeps anyone from making the server hash megabytes.
+pub type Password = str where self.len() >= 8 && self.len() <= 200
+
+@derive(std.Json)
+pub struct NewUser { pub name: UserName, pub password: Password }
+
+@derive(std.Json)
+pub struct SignIn { pub name: str, pub password: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Me { pub name: str }
+
+/// Somebody else has the name already.
+@derive(Copy)
+pub struct NameTaken {}
+impl http.Status for NameTaken { fn status(e: Self) -> u16 { 409 } }
+
+/// The name or the password is wrong. Which one is for us to know.
+@derive(Copy)
+pub struct WrongPassword {}
+impl http.Status for WrongPassword { fn status(e: Self) -> u16 { 401 } }
+
+/// Accounts.
+@derive(spatter.Api)
+pub service Users {
+    /// Make an account, and sign in.
+    @http.post(path: "/register", status: 201)
+    @http.body(user)
+    @spatter.limit(per_minute: 10)
+    fn register(user: NewUser) -> Me fails { NameTaken, HashFailed, DatabaseFailed }
+
+    /// Sign in.
+    @http.post(path: "/login")
+    @http.body(sign_in)
+    @spatter.limit(per_minute: 10)
+    fn login(sign_in: SignIn) -> Me fails { WrongPassword, HashFailed, DatabaseFailed }
+
+    /// Sign out.
+    @http.post(path: "/logout")
+    fn logout() -> ()
+
+    /// Who you are.
+    @http.get(path: "/me")
+    @spatter.auth
+    fn me() -> Me
+}
+
+@derive(sql.Row)
+priv struct Account { pub name: str, pub password: str }
+
+pub layer Users.Database: Users needs { sql.Db, std.Log, std.sys.Random, spatter.User, spatter.Auth.Cookies } {
+    fn register(user: NewUser) -> Me fails { NameTaken, HashFailed, DatabaseFailed } {
+        let name: str = user.name.clone()
+        let hash = hash_password(user.password.clone())?
+        let _ = sql"INSERT INTO users(name, password) VALUES($name, $hash)".exec() catch {
+            sql.Error.UniqueViolation => fail NameTaken {},
+            e => fail database_failed(e),
+        }
+        spatter.Auth.sign_in(name, [])
+        Me { name }
+    }
+
+    fn login(sign_in: SignIn) -> Me fails { WrongPassword, HashFailed, DatabaseFailed } {
+        if sign_in.password.len() > 200 { fail WrongPassword {} }
+        let found = sql"SELECT name, password FROM users WHERE name = ${sign_in.name}".query_opt<Account>() catch { e => fail database_failed(e) }
+        let .Some(account) = found else {
+            waste_time(sign_in.password)?
+            fail WrongPassword {}
+        }
+        if !is_password(sign_in.password, account.password)? { fail WrongPassword {} }
+        spatter.Auth.sign_in(account.name, [])
+        Me { name: account.name.clone() }
+    }
+
+    fn logout() -> () { spatter.Auth.sign_out() }
+
+    fn me() -> Me { Me { name: spatter.User.name() } }
+}

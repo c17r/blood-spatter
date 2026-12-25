@@ -1,0 +1,7 @@
+.blood
+.git
+.env
+.env.*
+starter_app
+*.db
+*.db-*

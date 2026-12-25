@@ -135,7 +135,12 @@ priv fn list_setting(all: config.Snapshot, key: str) -> Vec<str> {
 }
 
 /// Reads your own settings, declared as a struct with `@derive(config.Config)`, from the same
-/// sources as [[Settings]]. Fails with every problem at once.
-pub fn load<T: config.Config>() -> T from {} needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
-    snapshot()?.decode<T>()?
+/// sources as [[Settings]]. Every problem at once is explained on stderr before it fails.
+pub fn load<T: config.Config>() -> T from {} needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { config.Error } {
+    try { snapshot()?.decode<T>()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("spatter: $e")
+            fail e
+        }
+    }
 }

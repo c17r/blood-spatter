@@ -1,0 +1,32 @@
+/// Each test runs the whole app in memory, with a database of its own.
+namespace starter_plain
+
+test "a todo can be added, changed and removed" {
+    provide {
+        std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
+        Todos.Database, Todos.App, spatter.Defaults, http.Call.Loopback
+    } {
+        let api = Todos.Client { base: "http://local" }
+        let made = api.add(NewTodo { title: Title("milk") })?
+        assert made == Todo { id: made.id, title: "milk", done: false }
+
+        let changed = api.change(made.id, TodoChange { title: Title("oat milk"), done: true })?
+        assert api.all()? == [changed]
+
+        api.remove(made.id)?
+        assert http.call(.Get, "/todos/${made.id}").status == 404
+        assert http.call(.Delete, "/todos/${made.id}").status == 404
+    }
+}
+
+test "a todo needs a title" {
+    provide {
+        std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
+        Todos.Database, Todos.App, spatter.Defaults
+    } {
+        let answer = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": ""}"#)
+        assert answer.status == 422
+        let body = std.bytes.to_str(answer.body.as_bytes()) ?? ""
+        assert body.contains(r#""title":["must be 1 to 80 characters"]"#)
+    }
+}

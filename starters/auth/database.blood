@@ -1,0 +1,24 @@
+/// The database: its tables, and what happens when it fails.
+namespace starter_auth
+
+/// Every change to the tables, oldest first. The app applies new ones when it starts.
+/// Add to the end, and never edit one that has run somewhere.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "create_users", up: "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, password TEXT NOT NULL)" },
+        sql.Migration { version: 2, name: "create_todos", up: "CREATE TABLE todos(id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(name), title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)" },
+        sql.Migration { version: 3, name: "index_todos", up: "CREATE INDEX todos_by_owner ON todos(owner)" },
+    ]
+}
+
+/// The database failed. Callers get a plain `500`.
+@derive(Copy)
+pub struct DatabaseFailed {}
+
+impl http.Status for DatabaseFailed { fn status(e: Self) -> u16 { 500 } }
+
+/// Logs what went wrong, which is not for callers to see.
+pub fn database_failed(error: sql.Error) -> DatabaseFailed needs { std.Log } {
+    std.Log.log(.Error, "starter_auth", "the database failed: $error")
+    DatabaseFailed {}
+}

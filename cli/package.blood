@@ -1,0 +1,6 @@
+/// `spatter_cli`: the `spatter` command, which creates apps and runs them while you work on them.
+Package {
+    name: "spatter_cli"
+    version: "0.1.0"
+    entry: "spatter_cli.main"
+}

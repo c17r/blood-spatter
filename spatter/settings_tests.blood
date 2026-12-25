@@ -10,7 +10,7 @@ priv struct Shop {
 }
 
 test "defaults apply with no files and no variables" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         let s = load<Settings>()?
         assert s.port == 8080 && s.address == "127.0.0.1" && s.log_level == "info"
         assert environment() == "production" && !is_development()
@@ -18,7 +18,7 @@ test "defaults apply with no files and no variables" {
 }
 
 test "each source wins over the one before it" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("SPATTER_ENV", "development"), ("SERVER__MAX_BODY", "5")])?) } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("SPATTER_ENV", "development"), ("SERVER__MAX_BODY", "5")])?) } {
         std.sys.write_text("app.toml", "[server]\nport = 1\naddress = \"1.1.1.1\"\nshutdown_ms = 1\nmax_body = 1\n")?
         std.sys.write_text("app.development.toml", "[server]\nport = 2\naddress = \"2.2.2.2\"\nmax_body = 2\n")?
         std.sys.write_text("app.production.toml", "[server]\nport = 9\n")?
@@ -33,13 +33,13 @@ test "each source wins over the one before it" {
 }
 
 test "PORT sets the port" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PORT", "9000")])?) } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("PORT", "9000")])?) } {
         assert load<Settings>()?.port == 9000
     }
 }
 
 test "an app reads its own settings from the same places" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("DATABASE_URL", "live.db"), ("name", "stray")])?) } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("DATABASE_URL", "live.db"), ("name", "stray")])?) } {
         std.sys.write_text("app.toml", "[shop]\nname = \"Corner\"\n")?
         let shop = load<Shop>()?
         assert shop.name == "Corner" && shop.db == "live.db"
@@ -47,7 +47,7 @@ test "an app reads its own settings from the same places" {
 }
 
 test "a bad value names the setting but never shows it" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("SERVER__PORT", "hunter2")])?) } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("SERVER__PORT", "hunter2")])?) } {
         let shown = try { let _ = load<Settings>()?; "" } catch { e => "$e" }
         assert shown.contains("server.port")
         assert !shown.contains("hunter2")
@@ -55,7 +55,7 @@ test "a bad value names the setting but never shows it" {
 }
 
 test "a broken file is an error, not a silent default" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         std.sys.write_text("app.toml", "[server\nport = 1\n")?
         let shown = try { let _ = load<Settings>()?; "" } catch { e => "$e" }
         assert shown.contains("app.toml")

@@ -1,0 +1,105 @@
+/// Tests of the `spatter` command that need neither a compiler nor the internet.
+namespace spatter_cli
+
+test "the starters in the command are the ones in the repository" {
+    provide { std.sys.Host } {
+        // Tests run where `blood test` was started: the repository or this folder.
+        let starters = if std.sys.Fs.exists("starters")? { "starters" } else { "../starters" }
+        for (folder, files) in [("shared", shared_files()), ("plain", plain_files()), ("auth", auth_files())] {
+            for f in files {
+                let there = std.sys.Fs.read_text("$starters/$folder/${f.path}")?
+                // If this fails, run cli/embed.sh.
+                assert there == f.text
+            }
+        }
+    }
+}
+
+test "a new app goes by its own name everywhere" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        for auth in [false, true] {
+            let name = if auth { "my-shop" } else { "my-list" }
+            let package = if auth { "my_shop" } else { "my_list" }
+            write_app(name, auth)?
+            assert std.sys.Fs.read_text("$name/package.blood")?.contains("entry: \"$package.main\"")
+            assert std.sys.Fs.read_text("$name/main.blood")?.contains("namespace $package\n")
+            assert std.sys.Fs.read_text("$name/app.toml")?.contains("path = \"$package.db\"")
+            for e in std.sys.Fs.list(name)? {
+                assert !std.sys.Fs.read_text("$name/${e.name}")?.contains("starter_")
+            }
+        }
+    }
+}
+
+test "only an app with accounts has a secret, and git and Docker leave it out" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        write_app("one", false)?
+        write_app("two", true)?
+        write_app("three", true)?
+        assert !std.sys.Fs.exists("one/.env")?
+        let secret = std.sys.Fs.read_text("two/.env")?
+        assert secret.len() == "AUTH__SECRET=\n".len() + 64
+        assert secret != std.sys.Fs.read_text("three/.env")?
+        assert std.sys.Fs.read_text("two/.gitignore")?.contains("\n.env\n")
+        assert std.sys.Fs.read_text("two/.dockerignore")?.contains("\n.env\n")
+    }
+}
+
+test "names that can't work are refused" {
+    assert name_problem("shop") is .None
+    assert name_problem("my-shop_2") is .None
+    for bad in ["", "Shop", "2shop", "-shop", "my shop", "../shop", "a/b", "été", "http", "test"] {
+        assert name_problem(bad) is .Some(_)
+    }
+}
+
+test "an existing folder is left alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("shop")?
+        std.sys.Fs.write("shop/notes.txt", std.bytes.of_str("mine"))?
+        let problem = try { write_app("shop", false)?; "" } catch { Problem { text } => text.clone() }
+        assert problem == "there already is a 'shop' here"
+        assert std.sys.Fs.list("shop")?.len() == 1
+    }
+}
+
+test "the app is built again for its code and settings, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("app/more")?
+        std.sys.Fs.make_dir_all("app/.blood")?
+        for f in ["main.blood", "more/deep.blood", "app.toml", ".env", "main_tests.blood", "README.md", "shop.db", ".blood/x.blood"] {
+            std.sys.Fs.write("app/$f", std.bytes.of_str("1"))?
+        }
+        let seen = look("app")
+        assert seen.map({ s => s.path.clone() }) == ["app/.env", "app/app.toml", "app/main.blood", "app/more/deep.blood"]
+        std.sys.Fs.write("app/README.md", std.bytes.of_str("longer"))?
+        assert look("app") == seen
+        std.sys.Fs.write("app/more/deep.blood", std.bytes.of_str("longer"))?
+        assert look("app") != seen
+    }
+}
+
+test "the app runs in development mode unless told otherwise" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/ada")
+        assert app_environment() == ["HOME=/home/ada", "SPATTER_ENV=development"]
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("SPATTER_ENV", "staging")
+        assert app_environment() == ["SPATTER_ENV=staging"]
+    }
+}
+
+test "only code needs a build" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for f in ["main.blood", "app.toml", ".env"] { std.sys.Fs.write(f, std.bytes.of_str("1"))? }
+        let seen = look(".")
+        assert changed(mut seen) is .None
+        std.sys.Fs.write("app.toml", std.bytes.of_str("longer"))?
+        assert changed(mut seen) is .Some(.Settings)
+        assert changed(mut seen) is .None
+        std.sys.Fs.write(".env", std.bytes.of_str("longer"))?
+        std.sys.Fs.write("main.blood", std.bytes.of_str("longer"))?
+        assert changed(mut seen) is .Some(.Code)
+    }
+}

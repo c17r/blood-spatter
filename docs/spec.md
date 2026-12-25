@@ -1,6 +1,6 @@
 # Spatter product spec
 
-Status: **approved**. Milestones 1 to 4 of version 1 are built.
+Status: **approved**. All of version 1 is built.
 
 Spatter is a web framework for Blood. It takes its ideas from ASP.NET and its style from Blood. It is for anyone building web apps in Blood, and carries the same pre-alpha label as the language. It ends up equally good at JSON APIs and server-rendered sites, and gets there one version at a time.
 
@@ -212,7 +212,7 @@ To protect a whole API, put `@spatter.auth` on the service and `public: true` on
 2. Validation (**done**)
 3. Sign-in, permissions, rate limits, CORS (**done**)
 4. API docs (**done**)
-5. Starter app, `spatter new`, `spatter dev`, guides (including "Coming from ASP.NET")
+5. Starter apps, `spatter new`, `spatter dev`, guides (**done**)
 
 **Version 1 is done when** someone new can go from `spatter new` to a tested API with sign-in and a database using only the docs, on macOS and Linux.
 
@@ -229,7 +229,7 @@ Not planned: a Blazor-style UI.
 ## Limits to be honest about
 
 - **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
-- **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The docs will show how to run Spatter under a supervisor that restarts it.
+- **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The [production guide](production.md) shows how to run it under something that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
 - **Upgrades will break things.** Each Spatter release targets one Blood release, starting with 0.0.22. Blood's `dev` branch has already renamed `Todos.App` to `Todos.Http.App`.
 - **Rules can't be used everywhere yet.** Blood 0.0.22 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
@@ -248,17 +248,20 @@ Not planned: a Blazor-style UI.
 6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `auth.secret`.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
 8. **Docs are on in development only.** `docs.enabled = true` turns them on elsewhere, for anyone. `@spatter.docs(hidden: true)` leaves out an endpoint.
+9. **Two starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. PostgreSQL is explained in a guide.
+10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. It doesn't refresh the browser.
+11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. Ready-made downloads come later.
 
 ## What has been checked
 
-On Blood 0.0.22 and macOS, throwaway prototypes confirmed:
+On Blood 0.0.22, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 
-- wrapping layers work as middleware, including on a running server
-- refined types reject bad request bodies with a `422`
-- `spatter.Api` can build on `http.Api` and generate the permission checks
-- both sample apps compile and their tests pass, with stand-ins for `spatter.Auth`, `spatter.Defaults` and `spatter.run`
-- `@spatter.auth` with no sign-in layer is a compile error
+- all tests of the framework, the command, the example and both starters
+- `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
+- the `Dockerfile` of a new app, with data that outlives the container
+
+On macOS only: the steps of the guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
 
 **Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. Blood gives spatter no way to notice this, so the README warns about it.
 
-Not yet tried: `spatter dev`, and anything on Linux.
+Not yet tried: Linux on x86-64, and the systemd, Caddy and nginx examples in the production guide.

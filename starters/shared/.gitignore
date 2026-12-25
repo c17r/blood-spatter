@@ -1,0 +1,6 @@
+.blood/
+/starter_app
+*.db
+*.db-*
+.env
+.env.*

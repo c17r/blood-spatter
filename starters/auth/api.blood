@@ -1,0 +1,16 @@
+/// Everything the app answers.
+namespace starter_auth
+
+@derive(spatter.Api)
+pub service Api {
+    @http.mount(path: "/users")
+    fn users(mut r: http.At<Users.Routes>) -> http.Response
+
+    @http.mount(path: "/todos")
+    fn todos(mut r: http.At<Todos.Routes>) -> http.Response
+}
+
+pub layer Api.Live: Api needs { Users, Todos, spatter.User, spatter.Limits } {
+    fn users(mut r: http.At<Users.Routes>) -> http.Response { Users.handle(mut r) }
+    fn todos(mut r: http.At<Todos.Routes>) -> http.Response { Todos.handle(mut r) }
+}

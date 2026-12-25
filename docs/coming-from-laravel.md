@@ -1,0 +1,139 @@
+# Coming from Laravel (PHP)
+
+This guide says what you know from Laravel is called here, and where spatter differs. Coming from Laravel Rust? There is [a guide for that](coming-from-laravel-rust.md) too.
+
+Spatter is much smaller than Laravel. It does JSON APIs for now, with nothing like Blade, queues, mail, the scheduler, cache or sessions. Pages, sessions and background jobs are planned for version 2.
+
+| Laravel | Spatter |
+|---|---|
+| `laravel new my-shop` | `spatter new my-shop` |
+| `composer run dev` | `spatter dev` |
+| `php artisan test` | `blood test` |
+| `php artisan route:list` | `/docs` in the browser |
+| `routes/api.php` and controllers | a `service` with `@derive(spatter.Api)` |
+| `Route::get('/todos/{id}', ..)` | `@http.get(path: "/todos/{id}")` |
+| Form request with `rules()` | a struct whose types carry the rules |
+| `messages()` | `@spatter.validation(message: "..")` |
+| `abort(404)` | `fail std.NotFound {}` |
+| Service container | `needs { .. }` and `provide { .. }` |
+| Middleware | a layer that wraps `http.App` |
+| `auth` middleware | `@spatter.auth` |
+| `auth()->user()` | `spatter.User` |
+| Gates and policies | `@spatter.auth(policy: can_edit)` |
+| Sanctum tokens | `spatter.Auth.token(..)` |
+| `throttle:60,1` | `@spatter.limit(per_minute: 60)` |
+| `config/cors.php` | `cors.origins` in the settings |
+| `config/*.php` and `.env` | `app.toml` and `.env` |
+| `APP_ENV` | `SPATTER_ENV` |
+| `APP_KEY` | `AUTH__SECRET` |
+| Migrations | `sql.Migration`, run when the app starts |
+| Eloquent | SQL, with rows as structs |
+| `Log::info(..)` | `std.Log.log(.Info, ..)` |
+| `$this->getJson('/todos')` | `http.call(.Get, "/todos")` |
+| `$this->actingAs($user)` | `spatter.Auth.sign_in("ada", [])` in a test |
+| `/up` | `/health` |
+
+## An endpoint
+
+```php
+class StoreTodoRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return ['title' => ['required', 'string', 'max:80']];
+    }
+}
+
+class TodoController extends Controller
+{
+    public function store(StoreTodoRequest $request)
+    {
+        return Todo::create($request->validated());
+    }
+}
+
+Route::post('/todos', [TodoController::class, 'store']);
+```
+
+The route, the rules and the answer are all in the declaration here:
+
+```blood
+pub type Title = str where self.len() > 0 && self.len() <= 80
+
+@derive(std.Json)
+pub struct NewTodo { pub title: Title }
+
+@derive(spatter.Api)
+pub service Todos {
+    /// Add a todo.
+    @http.post(path: "/todos", status: 201)
+    @http.body(todo)
+    fn add(todo: NewTodo) -> Todo fails { DatabaseFailed }
+}
+
+pub layer Todos.Database: Todos needs { sql.Db, std.Log } {
+    fn add(todo: NewTodo) -> Todo fails { DatabaseFailed } { .. }
+}
+```
+
+The service is what callers see, and the layer is the code behind it. An endpoint can only answer with what it declares, which is also what `/docs` shows.
+
+## Things that work differently
+
+### The app is one program that keeps running
+
+PHP starts afresh for every request. Here the app starts once and stays, as with Laravel Octane. A layer's own values live as long as the app, so don't keep anything about one caller in them.
+
+That has two consequences:
+
+- Requests are handled **one at a time**, where PHP-FPM has a pool of workers. A handler that takes a second holds up everyone else for a second.
+- A bug, such as an index out of range, **ends the whole app** instead of one request. Run it under something that restarts it, as [Running in production](production.md) explains.
+
+You deploy one compiled file and `app.toml`. There is no PHP, Composer or `vendor` folder on the server.
+
+### Mistakes show up when you build
+
+Blood is compiled and typed. A layer that needs a database in an app without one, or `@spatter.auth` in an app without sign-in, doesn't compile. There are no facades and nothing is looked up by name while the app runs.
+
+### Middleware runs in the opposite order
+
+In Laravel, the first middleware you list sees the request first. Here **the last layer does**, because each layer wraps the ones before it. That is why `spatter.Defaults` goes last:
+
+```blood
+provide {
+    spatter.Host, sql.sqlite.Open(settings.database, .{}),
+    Todos.Database, Todos.App,
+    spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults
+} { .. }
+```
+
+### Validation
+
+Invalid JSON requests get a `422` with every invalid field, as you are used to. The body is slightly different: `title` and `status` instead of `message`. `errors` has the same shape.
+
+A field is required unless it is an `Option` or has a default. Rules only look at the value itself. There is no `unique:users`: let the database refuse it, and turn that into an answer, as [Database](database.md#errors) shows.
+
+### There is no Eloquent
+
+You write SQL, and the values in it are sent as parameters:
+
+```blood
+let open = sql"SELECT id, title, done FROM todos WHERE done = $done".query_as<Todo>()?
+```
+
+There are no relationships, scopes, factories or model events, and no `php artisan migrate`: new migrations run when the app starts. They have no `down`. See [Database](database.md). An ORM is an idea for a later version.
+
+### Errors are values
+
+Blood has no exceptions. A function lists what can go wrong in `fails`, and callers handle it with `catch` or pass it on with `?`. To choose the status of your own error:
+
+```blood
+pub struct NameTaken {}
+impl http.Status for NameTaken { fn status(e: Self) -> u16 { 409 } }
+```
+
+### Accounts are code in your app
+
+`spatter new my-shop --auth` puts code for registering and signing in into your app, like a very small starter kit. It has no password reset or e-mail verification.
+
+Sign-ins aren't stored anywhere, unlike sessions and Sanctum tokens. So you can't end a single one early, only all of them, by changing `AUTH__SECRET`.
