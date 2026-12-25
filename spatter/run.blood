@@ -84,6 +84,10 @@ pub fn run() needs {
     let (server, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr, port: settings.port }, move serving)
     defer handle.release()
     let workers = settings.workers ?? std.num.max(8, 4 * std.tasks.Tasks.width())
-    serve(move server, signals, room, std.num.min(workers, http.WorkerPool.max_workers()))?
+    let most = http.WorkerPool.max_workers()
+    if workers > most {
+        std.Log.log(.Warn, "spatter", "server.workers is $workers, but this machine allows $most, so $most requests are handled at a time")
+    }
+    serve(move server, signals, room, std.num.min(workers, most))?
     std.Log.log(.Info, "spatter", "stopped")
 }

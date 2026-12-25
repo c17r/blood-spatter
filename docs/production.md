@@ -102,7 +102,9 @@ Only do this when every request comes through the proxy. Anyone who reaches the 
 
 ## How much it can take
 
-The app handles several requests at a time: 4 for each processor, and at least 8. More than that wait their turn. Change the number with `SERVER__WORKERS`. More helps when handlers mostly wait for something else, such as another website.
+The app handles several requests at a time: 4 for each processor, and at least 8. More than that wait their turn. Change the number with `SERVER__WORKERS`. More helps when handlers mostly wait for something else, such as another website. There is a ceiling, usually around 190. If you ask for more, the app says so when it starts and uses the ceiling.
+
+Blood's server keeps at most 10,000 connections open, and closes any beyond that without an answer. Spatter has no setting for it. The operating system's limit on open files (`ulimit -n`) counts too, and is often lower: 1,024 on many Linux servers. With systemd, raise it with `LimitNOFILE=20000` under `[Service]`.
 
 Checking a password takes about 0.2 seconds of a processor's time on purpose, so many people signing in at once still slow everyone down. Leave slow work such as sending e-mail to another program.
 
