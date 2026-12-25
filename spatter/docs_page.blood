@@ -122,7 +122,8 @@ function rules(given) {
   out.push(range(type.minimum, type.maximum), range(type.minLength, type.maxLength, 'character'), range(type.minItems, type.maxItems, 'item'));
   if (type.exclusiveMinimum !== undefined) out.push('more than ' + type.exclusiveMinimum);
   if (type.exclusiveMaximum !== undefined) out.push('less than ' + type.exclusiveMaximum);
-  if (type.description) out.push(type.description);
+  // What is written at the field comes before what is written at its type.
+  out.push((given || {}).description || schema.description || type.description);
   return out.filter(Boolean).join('. ');
 }
 

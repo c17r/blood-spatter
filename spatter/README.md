@@ -206,7 +206,7 @@ Outside development both addresses answer `404`. `docs.enabled = true` turns the
 Limits:
 
 - Only services that derive `spatter.Api` are described in full. One that derives `http.Api` is missing, or shows up without its types when another service mounts it.
-- Comments on types and their fields don't reach the docs yet. A field with `@spatter.validation(message: "..")` shows that message.
+- Comments on types and their fields don't reach the docs, because Blood 0.0.23 doesn't pass them on. A field with `@spatter.validation(message: "..")` shows that message.
 - A rule that isn't a range or a length shows as "Has a rule of its own". Enums whose variants hold something, and fields with a hand-written JSON name (`rename:`), aren't described.
 - The page loads nothing from other sites, and keeps a token you enter only until you close it. "Try it" can't set cookies, but sends those the browser already has.
 
