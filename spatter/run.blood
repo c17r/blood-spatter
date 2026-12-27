@@ -15,6 +15,11 @@ priv fn refuse(what: str) -> std.sys.IoError needs { std.sys.Stdio } {
     std.sys.IoError { path: "settings", kind: .Invalid }
 }
 
+/// What `http` is told about the requests it may accept.
+priv fn http_config(s: Settings) -> http.Config {
+    http.Config { max_body: s.max_body, max_head: s.max_head, max_headers: s.max_headers }
+}
+
 /// Reads [[Settings]] and serves the provided `http.App` until Ctrl-C or a termination signal, then
 /// lets open requests finish for up to `server.shutdown_ms`. Background jobs run at the same time, and
 /// then get as long to finish.
@@ -35,6 +40,8 @@ pub fn run() needs {
         _ => fail refuse("log.format must be auto, text or json"),
     }
     if settings.workers is .Some(0) { fail refuse("server.workers must be at least 1") }
+    if settings.max_head == 0 { fail refuse("server.max_head must be at least 1") }
+    if settings.max_headers == 0 { fail refuse("server.max_headers must be at least 1") }
     if settings.token_minutes > MAX_MINUTES { fail refuse("auth.token_minutes is more than ten years") }
     if settings.cookie_days > MAX_MINUTES / 1440 { fail refuse("auth.cookie_days is more than ten years") }
     if settings.session_minutes == 0 || settings.session_minutes > MAX_MINUTES { fail refuse("session.idle_minutes must be from 1 to $MAX_MINUTES") }
@@ -89,7 +96,7 @@ pub fn run() needs {
     let serving = http.ServerConfig {
         addr,
         port: settings.port,
-        config: http.Config { max_body: settings.max_body },
+        config: http_config(settings),
         drain_ms: settings.shutdown_ms,
     }
     let room = serving.max_conns

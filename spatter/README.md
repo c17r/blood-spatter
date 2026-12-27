@@ -241,7 +241,9 @@ Sources, where later ones win and every file is optional:
 |---|---|---|
 | `server.port` | `8080` | `PORT` works too |
 | `server.address` | `127.0.0.1` | Use `0.0.0.0` in a container |
-| `server.max_body` | `1048576` | Bytes |
+| `server.max_body` | `1048576` | Largest request body, in bytes. More is refused with `413` |
+| `server.max_head` | `8192` | Bytes for the address and all headers of a request, cookies included. More is refused with `431`, or `414` when the address alone is too long |
+| `server.max_headers` | `32` | Headers in one request. More is refused with `431` |
 | `server.workers` | 4 for each processor, at least 8 | How many requests are handled at a time |
 | `server.shutdown_ms` | `5000` | How long open requests, and then background jobs, may take to finish |
 | `jobs.workers` | `2` | How many background jobs run at a time. `0` leaves them to other copies of the app |

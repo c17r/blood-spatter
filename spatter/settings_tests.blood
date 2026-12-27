@@ -13,6 +13,7 @@ test "defaults apply with no files and no variables" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         let s = load<Settings>()?
         assert s.port == 8080 && s.address == "127.0.0.1" && s.log_level == "info"
+        assert s.max_head == http.MAX_HEAD && s.max_headers == http.MAX_HEADERS
         assert environment() == "production" && !is_development()
     }
 }

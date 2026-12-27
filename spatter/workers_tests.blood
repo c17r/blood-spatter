@@ -106,3 +106,42 @@ test "with one worker, requests wait for each other" {
         assert answers.filter({ a => a.contains("alone") }).len() == 1
     }
 }
+
+/// Sends two requests, one with a header of 10,000 bytes and one with 40 headers, and stops the server.
+priv fn visit_with_headers(handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net } {
+    let start = "POST /measure HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n"
+    let answers = [
+        ask(handle.port(), "${start}X-Long: ${"x".repeat(10000)}\r\n\r\nok"),
+        ask(handle.port(), "$start${"X-Many: 1\r\n".repeat(40)}\r\nok"),
+    ]
+    handle.shutdown()
+    answers
+}
+
+priv fn answers_to_headers(settings: Settings) -> Vec<str> needs {
+    http.App, AppState, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
+} fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { config: http_config(settings), drain_ms: 1000 })?
+    defer handle.release()
+    scope {
+        let visitor = fork { visit_with_headers(handle) }
+        serve(move server, signals, 100, 1, JobOptions {}) catch { _ => {} }
+        std.tasks.Task.join_ok(move visitor)
+    }
+}
+
+test "large and many headers are refused, unless the settings allow them" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
+        Meeting.Counted, Crowd.Real, Crowd.Http.App, spatter.Auth.Test, spatter.Defaults
+    } {
+        for refused in answers_to_headers(Settings {})? { assert refused.starts_with("HTTP/1.1 431") }
+        for allowed in answers_to_headers(Settings { max_head: 20000, max_headers: 60 })? { assert allowed.starts_with("HTTP/1.1 200") }
+        // Each has a setting of its own.
+        let only_large = answers_to_headers(Settings { max_head: 20000 })?
+        assert only_large[0].starts_with("HTTP/1.1 200") && only_large[1].starts_with("HTTP/1.1 431")
+    }
+}
