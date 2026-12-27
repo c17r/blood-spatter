@@ -293,6 +293,7 @@ let shop = spatter.load<Shop>()?
 | `spatter new my-shop` | Creates a todo API with SQLite, tests and a `Dockerfile` in the folder `my-shop` |
 | `spatter new my-shop --auth` | The same, with accounts |
 | `spatter new my-site --site` | Creates a website with accounts: pages and forms instead of an API. See [Build a site](../docs/site.md) |
+| `spatter new my-shop --rev dev` | Any of these, with another version of spatter than the release: a commit, a tag or a branch |
 | `spatter templates` | Turns the files in `templates` into `views.blood`. `spatter dev` does this by itself. With `--check` it only says whether that is up to date. See [Pages](../docs/pages.md#keep-the-html-in-files) |
 | `spatter dev` | Runs the app in this folder in development mode. Builds and restarts it when you save a `.blood` file, a template or `package.lock`. For a `.toml` file or `.env` it only restarts, which is quicker. Pages in the browser refresh themselves |
 

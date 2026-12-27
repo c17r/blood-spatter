@@ -454,7 +454,7 @@ Not planned: a Blazor-style UI.
 8. **Docs are on in development only.** `docs.enabled = true` turns them on elsewhere, for anyone. `@spatter.docs(hidden: true)` leaves out an endpoint.
 9. **Three starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. `--site` makes a website with accounts. PostgreSQL is explained in a guide.
 10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. Pages in the browser refresh themselves.
-11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. Ready-made downloads come later.
+11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. `spatter new --rev` takes a commit, a tag or a branch instead. Ready-made downloads come later.
 12. **Templates are compiled**, not read when the app starts, so that a mistake in one stops the build. They use the syntax Blood has for HTML instead of one of their own. The price is a generated file, `views.blood`, that belongs in git.
 
 ## What has been checked

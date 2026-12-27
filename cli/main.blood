@@ -13,6 +13,8 @@ priv enum Command {
         auth: bool,
         @cli.Command(help: "Create a website instead of an API: pages, forms and accounts")
         site: bool,
+        @cli.Command(value_name: "REV", help: "Use this version of spatter instead of the release: a commit, a tag or a branch")
+        rev: Option<str>,
     },
     @cli.Command(help: "Run the app in this folder in development mode, and restart it whenever you save a file")
     Dev,
@@ -48,7 +50,7 @@ pub fn main() {
         let code = cli.run_as<Command>("spatter", VERSION, { command =>
             try {
                 match command {
-                    .New { name, auth, site } => create(name, if site { .Site } else if auth { .Auth } else { .Plain })?,
+                    .New { name, auth, site, rev } => create(name, if site { .Site } else if auth { .Auth } else { .Plain }, rev)?,
                     .Dev => develop()?,
                     .Templates { check } => templates(check)?,
                 }

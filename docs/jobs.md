@@ -12,7 +12,7 @@ Waiting jobs are kept in your database, so a restart doesn't lose them. In `pack
 Dep { name: "spatter.sql", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "v0.1.0", path: "spatter-sql" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
-Use the same tag as for `spatter`, and run `blood pkg lock`.
+Use the same `tag` or `rev` as for `spatter`, and run `blood pkg lock`.
 
 ## Write a job
 

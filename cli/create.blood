@@ -45,14 +45,33 @@ priv enum Starter {
     Site,
 }
 
-priv fn package_file(package: str, starter: Starter) -> str {
+/// What is wrong with `rev` as the version of spatter to use, or `None`. A wrong one would only show
+/// after the app was made.
+priv fn rev_problem(rev: str) -> Option<str> {
+    let hex = true
+    for i in 0..rev.len() {
+        let c = rev.byte(i)
+        let digit = c >= '0' && c <= '9'
+        hex = hex && (digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+        let fits = digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '/' || c == '-'
+        if !fits || (i == 0 && c == '-') { return .Some("'$rev' can't be a version of spatter. Use a commit, a tag or a branch") }
+    }
+    if rev == "" || rev.len() > 200 { return .Some("--rev needs a commit, a tag or a branch") }
+    if hex && rev.len() >= 7 && (rev.len() != 40 || std.text.lower(rev) != rev) {
+        return .Some("'$rev' looks like a commit. Write all 40 characters of it, in lowercase")
+    }
+    .None
+}
+
+/// The `package.blood` of a new app. With an empty `rev` it uses the release this command came with.
+priv fn package_file(package: str, starter: Starter, rev: str) -> str {
     let text = r##"Package {
     name: "APP"
     version: "0.1.0"
     toolchain: "0.0.25"
     entry: "APP.main"
     deps: [
-        Dep { name: "spatter", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "vVERSION", path: "spatter" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "spatter", source: .Git { url: "https://github.com/c17r/blood-spatter", PIN, path: "spatter" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 SITE        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -68,16 +87,16 @@ SITE        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Proce
     ]
 }
 "##
-    let site = r##"        Dep { name: "spatter.sql", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "vVERSION", path: "spatter-sql" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    let site = r##"        Dep { name: "spatter.sql", source: .Git { url: "https://github.com/c17r/blood-spatter", PIN, path: "spatter-sql" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "html", source: .Blood }
 "##
-    text.replace("SITE", if starter == .Site { site } else { "" }).replace("APP", package).replace("VERSION", VERSION)
+    text.replace("SITE", if starter == .Site { site } else { "" }).replace("APP", package).replace("PIN", if rev == "" { "tag: \"v$VERSION\"" } else { "rev: \"$rev\"" })
 }
 
 /// Every file of a new app. `secret` signs its cookies, and is only used in an app with accounts.
-priv fn app_files(name: str, starter: Starter, secret: str) -> Vec<File> {
+priv fn app_files(name: str, starter: Starter, rev: str, secret: str) -> Vec<File> {
     let package = package_name(name)
-    let out: Vec<File> = [File { path: "package.blood", text: package_file(package, starter) }]
+    let out: Vec<File> = [File { path: "package.blood", text: package_file(package, starter, rev) }]
     let files = match starter { .Plain => plain_files(), .Auth => auth_files(), .Site => site_files() }
     for f in shared_files() {
         // A starter can have its own version of a shared file.
@@ -93,13 +112,13 @@ priv fn app_files(name: str, starter: Starter, secret: str) -> Vec<File> {
 }
 
 /// Writes the files into a new folder `name`. Fails when there is something with that name.
-priv fn write_app(name: str, starter: Starter) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+priv fn write_app(name: str, starter: Starter, rev: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
     if name_problem(name) is .Some(problem) { fail Problem { text: problem } }
     let taken = std.sys.Fs.exists(name) catch { e => fail unwritable(name, e) }
     if taken { fail Problem { text: "there already is a '$name' here" } }
     let secret = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "the system gave no random bytes for a secret" } }
     std.sys.Fs.make_dir_all(name) catch { e => fail unwritable(name, e) }
-    for f in app_files(name, starter, std.enc.hex_str(secret)) {
+    for f in app_files(name, starter, rev, std.enc.hex_str(secret)) {
         let path = std.path.join(name, f.path)
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? name) catch { e => fail unwritable(path, e) }
         // Like any other file, except for the secret, which is only for whoever made the app.
@@ -119,8 +138,9 @@ priv fn unwritable(path: str, error: std.sys.IoError) -> Problem {
 }
 
 /// Runs `spatter new`.
-priv fn create(name: str, starter: Starter) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
-    write_app(name, starter)?
+priv fn create(name: str, starter: Starter, rev: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    if rev is .Some(r) { if rev_problem(r) is .Some(problem) { fail Problem { text: problem } } }
+    write_app(name, starter, rev ?? "")?
     say("Created $name. Fetching its packages...")
     let fetched = blood(["pkg", "lock"], name) catch { p => fail Problem { text: "${p.text} The app is there. Once you have Blood, run 'blood pkg lock' in $name" } }
     if !fetched {
