@@ -367,10 +367,10 @@ Not planned: a Blazor-style UI.
 - **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
 - **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The [production guide](production.md) shows how to run it under something that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
-- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.24. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
-- **Rules can't be used everywhere yet.** Blood 0.0.24 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
+- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.25. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
+- **Rules can't be used everywhere yet.** Blood 0.0.25 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
-- **Docs can't describe fields.** Blood 0.0.24 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
+- **Docs can't describe fields.** Blood 0.0.25 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **An upload costs a thread as well**, for as long as it takes to arrive, and its connection closes afterwards. Someone whose file is refused while they still send it may see a connection error in place of the answer.
 - **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
@@ -393,6 +393,8 @@ Not planned: a Blazor-style UI.
 12. **Templates are compiled**, not read when the app starts, so that a mistake in one stops the build. They use the syntax Blood has for HTML instead of one of their own. The price is a generated file, `views.blood`, that belongs in git.
 
 ## What has been checked
+
+On Blood 0.0.25, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and the starter with accounts on a running server. Blood's standard library and packages are the same as in 0.0.24. Only the compiler changed.
 
 On Blood 0.0.24, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 
