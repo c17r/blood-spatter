@@ -264,7 +264,8 @@ priv fn look_at(bytes: [u8], routes: http.Router, most: u64) -> Start {
 
     let path = words[1].split("?")[0].clone()
     let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
-    let whole = "$LIST_FILES$path"
+    // The router drops the slash of a first page that has something in front of it.
+    let whole = if path == "/" { LIST_FILES.clone() } else { "$LIST_FILES$path" }
     let takes_files = match routes.match_bytes(method, whole, mut spans) {
         .Found { index, .. } => match routes.policy(index.to_u32()) { .Some(p) => p.body_plan is .Spool { .. }, .None => false },
         _ => false,

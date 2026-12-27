@@ -19,17 +19,6 @@ blood build spatter_cli.main -o ~/.blood/bin/spatter
 
 That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.0`. You can delete the `blood-spatter` folder.
 
-### Before the first release
-
-> [!NOTE]
-> Version 0.1.0 isn't released yet, so the tag `v0.1.0` doesn't exist. Until then, leave out `--branch v0.1.0` above, and add `--rev dev` to every `spatter new` in these guides:
-
-```sh
-spatter new my-list --rev dev
-```
-
-`--rev` says which version of spatter an app uses: a branch, a tag, or a commit with all of its 40 characters. The app stays at what that was when you created it. `blood pkg update` gets a newer one.
-
 ## Create an app
 
 There are three to start from. All of them have a database and tests:

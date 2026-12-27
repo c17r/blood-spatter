@@ -466,13 +466,15 @@ On Blood 0.0.25, on macOS 15 (Apple silicon) and Linux (Ubuntu, x86-64), at comm
 - installing the command from GitHub, all tests of the framework, the command, the example and the three starters, and `spatter new --rev` with `--site`, `--auth` and neither
 - a new site on a running server, with `curl`: accounts on two devices, a form from another site, a live message, caching, and uploads of 50 MB and over the limit
 - `spatter dev` through a change, a mistake, a fix and Ctrl-C
+- memory with files of 300 MB, also four at once: less than 10 MB for the whole app
 
 On Blood 0.0.25, on Linux (Ubuntu, x86-64) only:
 
 - live updates on a running server, with `curl` and with the script in Chrome 159: messages, 21 at once, a hidden tab, going back, a restart, and a proxy that answers `502` meanwhile. The end after 30 minutes was only tested with the clock moved forward
+- memory over 30,000 pages and 4,000 uploads, which stops growing after the first few
 - response caching on a running server: six requests at once, `304` and clearing
 - the site starter in Chrome 159 with JavaScript turned off: every page and form, two browsers at once, light and dark mode, and the width of a phone
-- `spatter new` with `--site`, `--auth` and neither, but with the packages from a local copy, because there is no release yet
+- `spatter new` with `--site`, `--auth` and neither, but with the packages from a local copy, before the first release
 - the steps of the guides to getting started, sites, pages, forms, background jobs, live updates and caching. The one to sites with `spatter dev`
 - the `Dockerfile` with a new site, with the packages from a local copy: signing in, public files, stopping, and data that outlives the container
 - moving a new API and a new site to PostgreSQL 18 with the guide to databases

@@ -390,3 +390,20 @@ test "the docs describe a form with files" {
         assert doc.contains("\"required\":[\"title\",\"photo\"]")
     }
 }
+
+@derive(spatter.Pages)
+priv service Inbox {
+    @http.post(path: "/")
+    @http.form(form)
+    fn add(form: spatter.Form<NewPhoto>) -> http.Response
+}
+priv layer Inbox.Real: Inbox needs { spatter.Files } {
+    fn add(form: spatter.Form<NewPhoto>) -> http.Response { http.Response.text(200, "${form.value is .Some(_)}") }
+}
+
+test "the first page of a site can take files" {
+    provide { Inbox.Real, Inbox.Http.App, spatter.Defaults } {
+        let .Some(routes) = file_routes()? else { assert false; return }
+        assert sees_upload(routes, "/") && sees_upload(routes, "/?x=1") && !sees_upload(routes, "/other")
+    }
+}
