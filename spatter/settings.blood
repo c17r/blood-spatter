@@ -79,6 +79,13 @@ pub struct Settings {
     /// The folder [[spatter.PublicFiles]] serves.
     @config.Config(key: "public.folder")
     pub public_folder: str = "public",
+    /// Largest file accepted in a form, in MB, unless its field has a limit of its own.
+    @config.Config(key: "uploads.max_mb")
+    pub upload_mb: u64 = 10,
+    /// The folder in which files are kept while their request is handled. Without one, the folder the
+    /// system has for temporary files.
+    @config.Config(key: "uploads.temp")
+    pub upload_temp: str = "",
     /// Whether `/docs` and `/openapi.json` answer. Without this, only in development.
     @config.Config(key: "docs.enabled")
     pub docs_enabled: Option<bool> = .None,

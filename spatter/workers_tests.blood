@@ -66,7 +66,7 @@ priv fn visit(handle: http.ServerHandle, size: u64, ms: u64) -> Vec<str> needs {
 }
 
 priv fn answers_with(workers: u64, size: u64, ms: u64) -> Vec<str> needs {
-    http.App, AppState, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Term])?
@@ -119,7 +119,7 @@ priv fn visit_with_headers(handle: http.ServerHandle) -> Vec<str> needs { std.sy
 }
 
 priv fn answers_to_headers(settings: Settings) -> Vec<str> needs {
-    http.App, AppState, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Term])?

@@ -1,0 +1,392 @@
+/// Tests for `uploads.blood`, `multipart.blood` and `intake.blood`.
+namespace spatter
+
+priv type PhotoTitle = str where self.len() >= 1 && self.len() <= 20
+
+@derive(std.Json, spatter.FormFields)
+priv struct NewPhoto {
+    pub title: PhotoTitle,
+    @spatter.file(max_mb: 1, types: "image/*, application/pdf")
+    pub photo: spatter.File,
+    pub note: Option<spatter.File>,
+    pub more: Vec<spatter.File>,
+}
+
+@derive(spatter.Pages)
+priv service Album {
+    @http.get(path: "/photos/new")
+    fn show() -> html.Html
+
+    @http.post(path: "/photos")
+    @http.form(form)
+    fn add(form: spatter.Form<NewPhoto>) -> http.Response
+
+    @http.post(path: "/members/photos")
+    @http.form(form)
+    @spatter.auth
+    fn add_as_member(form: spatter.Form<NewPhoto>) -> http.Response
+
+    @http.get(path: "/photos/{name}")
+    fn open(name: str) -> http.Response
+}
+
+@derive(spatter.Api)
+@http.Api(prefix: "/api")
+priv service AlbumApi {
+    @http.get(path: "/ping")
+    fn ping() -> str
+
+    @http.post(path: "/photos")
+    @http.form(photo)
+    fn add(photo: NewPhoto) -> str
+}
+
+priv const ALBUM: str = "/tmp/spatter-uploads-test"
+
+priv layer Album.Real: Album needs { spatter.Files } {
+    fn show() -> html.Html {
+        let form = spatter.Form.empty<NewPhoto>()
+        html"<form method=\"post\" enctype=\"multipart/form-data\">${form.field("photo")}${form.field("note")}${form.field("more")}</form>"
+    }
+    fn add(form: spatter.Form<NewPhoto>) -> http.Response {
+        let .Some(p) = form.value else {
+            return http.Response.text(200, std.text.join(["title=${form.error("title")}", "photo=${form.error("photo")}", "more=${form.error("more")}", "typed=${form.text("title")}"], "; "))
+        }
+        let name = p.photo.random_name()
+        p.photo.save("$ALBUM/$name") catch { e => return http.Response.text(500, e.reason) }
+        let note = match p.note { .Some(n) => std.bytes.to_str(n.read() ?? []) ?? "?", .None => "-" }
+        http.Response.text(200, "$name ${p.photo.name} ${p.photo.kind} ${p.photo.size} $note ${p.more.len()}")
+    }
+    fn add_as_member(form: spatter.Form<NewPhoto>) -> http.Response { http.Response.text(200, "member") }
+    fn open(name: str) -> http.Response { spatter.send_file(ALBUM, name) }
+}
+
+priv layer AlbumApi.Real: AlbumApi needs { spatter.Files } {
+    fn ping() -> str { "pong" }
+    fn add(photo: NewPhoto) -> str { let title: str = photo.title; "$title: ${photo.photo.size} bytes" }
+}
+
+/// One part of a form. With `file`, it holds a file of that name.
+priv fn part(field: str, file: Option<str>, content: str) -> str {
+    let more = match file { .Some(name) => "; filename=\"$name\"\r\nContent-Type: application/x-whatever", .None => "" }
+    "--sep\r\nContent-Disposition: form-data; name=\"$field\"$more\r\n\r\n$content\r\n"
+}
+
+priv const GIF: str = "GIF89a, and then some"
+
+priv fn send_form(path: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: multipart/form-data; boundary=sep\r\n", "$body--sep--\r\n")
+}
+
+test "a form with files becomes the value of its type" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        let body = "${part("title", .None, "Sea")}${part("photo", .Some("C:\\pics\\my sea.gif"), GIF)}${part("note", .Some("n.txt"), "hello\r\n--se")}${part("more", .Some("a"), "1")}${part("more", .Some("b"), "2")}"
+        let res = send_form("/photos", body)
+        let words = body_of(res).split(" ")
+        assert res.status == 200
+        assert words[0].len() == 36 && words[0].ends_with(".gif")
+        assert body_of(res).ends_with(" my sea.gif image/gif 21 hello\r\n--se 2")
+
+        let sent = http.call(.Get, "/photos/${words[0]}")
+        assert sent.status == 200 && sent.content_type == "image/gif" && body_of(sent) == GIF
+        assert sent.header("Content-Disposition") is .None && sent.header(SEND_MARK) is .None
+        assert http.call(.Get, "/photos/other.gif").status == 404
+    }
+}
+
+test "files that break the rules are refused next to their field" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        let title = part("title", .None, "Sea")
+        // The name of a file doesn't matter, only what is in it.
+        assert body_of(send_form("/photos", "$title${part("photo", .Some("a.gif"), "<svg></svg>")}")) == "title=; photo=This must be an image or a PDF; more=; typed=Sea"
+        let large = "$GIF${"x".repeat(1048576)}"
+        assert body_of(send_form("/photos", "$title${part("photo", .Some("a.gif"), large)}")) == "title=; photo=This must be at most 1 MB; more=; typed=Sea"
+        // What browsers send when nobody chose a file.
+        let nothing = body_of(send_form("/photos", "$title${part("photo", .Some(""), "")}"))
+        assert nothing == "title=; photo=This is required; more=; typed=Sea"
+        // Text in place of a file.
+        assert body_of(send_form("/photos", "$title${part("photo", .None, "{\"id\":\"x\"}")}")) == nothing
+        let many = std.text.join([part("more", .Some("f$i"), "x") for i in 0..21], "")
+        assert body_of(send_form("/photos", "$title${part("photo", .Some("a.gif"), GIF)}$many")) == "title=; photo=; more=This must be at most 20 files; typed=Sea"
+    }
+}
+
+test "a form without enctype says what is missing" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        let res = http.call(.Post, "/photos", "Content-Type: application/x-www-form-urlencoded\r\n", "title=Sea&photo=a.gif")
+        assert body_of(res).contains("photo=spatter: write <form method=\"post\" enctype=\"multipart/form-data\">")
+        assert http.call(.Post, "/photos", "Content-Type: application/json\r\n", "{}").status == 415
+    }
+}
+
+test "broken forms are refused" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        for body in ["", "nonsense", "--sep", "--sep\r\nContent-Disposition: form-data; name=\"title\"", "--sep oh\r\n\r\n"] {
+            let res = http.call(.Post, "/photos", "Content-Type: multipart/form-data; boundary=sep\r\n", body)
+            assert res.status == 400
+        }
+        assert send_form("/photos", part("title", .None, "x".repeat(1048577))).status == 413
+    }
+}
+
+test "strangers are turned away before the form is read" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        assert send_form("/members/photos", "").status == 401
+    }
+}
+
+test "the token of a form with files is checked" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        AppState.configure(AppOptions { csrf_tokens: true, secret: "a long secret for this test only" })
+        let body = "${part("title", .None, "Sea")}${part("photo", .Some("a.gif"), GIF)}"
+        assert send_form("/photos", body).status == 403
+        let id = "browser"
+        let token = http.Cookie.sign(std.bytes.of_str(signing_key()), token_claim(id))
+        let headers = "Content-Type: multipart/form-data; boundary=sep\r\nCookie: $CSRF_COOKIE=$id\r\n"
+        let good = "$body${part(CSRF_FIELD, .None, token)}--sep--\r\n"
+        assert http.call(.Post, "/photos", headers, good).status == 200
+    }
+}
+
+test "file inputs" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        let page = body_of(http.call(.Get, "/photos/new"))
+        assert page.contains("<input id=\"field-photo\" name=\"photo\" type=\"file\" required accept=\"image/*,application/pdf\">")
+        assert page.contains("<input id=\"field-note\" name=\"note\" type=\"file\">")
+        assert page.contains("<input id=\"field-more\" name=\"more\" type=\"file\" multiple>")
+    }
+}
+
+test "an API takes files as well" {
+    provide { AlbumApi.Real, AlbumApi.Http.App, spatter.Defaults } {
+        assert body_of(send_form("/api/photos", "${part("title", .None, "Sea")}${part("photo", .Some("a.gif"), GIF)}")) == "Sea: 21 bytes"
+        let res = send_form("/api/photos", "${part("title", .None, "")}${part("photo", .Some("a.gif"), "text")}")
+        assert res.status == 422
+        assert body_of(res).contains("\"photo\":[\"must be an image or a PDF\"]") && body_of(res).contains("\"title\":[")
+    }
+}
+
+test "names that lead out of the folder are refused" {
+    for name in ["", "../a", "a/../b", "/etc/passwd", ".env", "a/.git", "a\\b", "a//b", "a\0"] { assert safe_parts(name) is .None }
+    assert safe_parts("2026/a b.jpg") is .Some(_)
+}
+
+test "what a file is" {
+    assert kind_of_bytes(b"\x00\x00\x00\x18ftypheic1234") == "image/heic"
+    assert kind_of_bytes(b"\x00\x00\x00\x18ftypisom1234") == "video/mp4"
+    assert kind_of_bytes(b"%PDF-1.7 ..") == "application/pdf"
+    for other in ["<html><script>", "<svg xmlns=\"\">", "hello", ""] { assert kind_of_bytes(std.bytes.of_str(other)) == "" }
+    for (kind, _) in KINDS { assert fits_types(kind, "") && fits_types(kind, kind) }
+    assert types_words("image/png, video/*, audio/*") == "must be a PNG file, a video or an audio file"
+}
+
+/// Everything about an answer of a server that visitors send files to, and what is left in its
+/// temporary folder.
+priv fn on_a_server(workers: u64, options: AppOptions) -> Vec<str> needs {
+    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
+} fails { std.sys.IoError } {
+    AppState.configure(options)
+    std.sys.Fs.make_dir_all(ALBUM)?
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let routes = file_routes() catch { _ => .None }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { config: http_config(Settings {}), drain_ms: 1000 })?
+    defer handle.release()
+    let answers = scope {
+        let visitor = fork { visit_and_stop(handle) }
+        serve(move server, signals, 100, workers, JobOptions {}, move routes) catch { _ => {} }
+        std.tasks.Task.join_ok(move visitor)
+    }
+    answers.push("${std.sys.Fs.list(options.upload_folder)?.len()} left")
+    answers
+}
+
+priv fn visit_and_stop(handle: http.ServerHandle) -> Vec<str> needs { std.sys.Clock, std.sys.Net } {
+    let answers = send_big_forms(handle.port())
+    handle.shutdown()
+    answers
+}
+
+/// Sends `pieces` one after the other, `ms` apart, and gives the answer.
+priv fn ask_slowly(port: u16, pieces: Vec<str>, ms: i64) -> str needs { std.sys.Clock, std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        for p in pieces {
+            std.sys.Net.send(fd, p)?
+            if ms > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1000000 }) }
+        }
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+        std.bytes.to_str(got.view_of())?
+    } catch { _ => "no answer" }
+}
+
+priv fn upload_head(path: str, length: u64, more: str = "") -> str {
+    "POST $path HTTP/1.1\r\nHost: x\r\n${more}Content-Type: multipart/form-data; boundary=sep\r\nContent-Length: $length\r\n\r\n"
+}
+
+priv const BIG: u64 = 5000000
+
+priv fn big_form() -> str { "${part("title", .None, "Sea")}${part("photo", .Some("sea.gif"), GIF)}${part("note", .Some("n"), "x")}${part("more", .Some("big"), "\r\n--se".repeat(BIG / 6))}--sep--\r\n" }
+
+priv fn send_big_forms(port: u16) -> Vec<str> needs { std.sys.Clock, std.sys.Net } {
+    let body = big_form()
+    let small = "${part("title", .None, "Sea")}${part("photo", .Some("sea.gif"), GIF)}--sep--\r\n"
+    let head = upload_head("/photos", small.len())
+    let cut = upload_head("/photos", small.len() + 1)
+    [
+        // Much more than `max_body`.
+        ask_slowly(port, ["${upload_head("/photos", body.len())}$body"], 0),
+        // In pieces that end in the middle of everything.
+        ask_slowly(port, [head[0..60].clone(), head[60..head.len()].clone(), small[0..3].clone(), small[3..100].clone(), small[100..small.len() - 3].clone(), small[small.len() - 3..small.len()].clone()], 20),
+        // A stranger, who still gets to read the answer.
+        ask_slowly(port, ["${upload_head("/members/photos", body.len())}$body"], 0),
+        // Waits for a word before it sends the rest.
+        ask_slowly(port, [upload_head("/photos", small.len(), "Expect: 100-continue\r\n"), small.clone()], 50),
+        // An address that takes no files accepts as little as ever.
+        ask_slowly(port, ["${upload_head("/elsewhere", body.len())}"], 0),
+        // Two lengths, which could mean two things.
+        ask_slowly(port, ["${upload_head("/photos", small.len(), "Content-Length: 5\r\nConnection: close\r\n")}$small"], 0),
+        // A name for an upload that somebody made up.
+        ask_slowly(port, ["${upload_head("/photos", small.len(), "X-Spatter-Upload: abc\r\nConnection: close\r\n")}$small"], 0),
+        // Hangs up on the way.
+        hang_up(port, "${cut}$small"),
+        ask_slowly(port, ["GET /photos/new HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"], 0),
+    ]
+}
+
+priv fn hang_up(port: u16, request: str) -> str needs { std.sys.Clock, std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        std.sys.Net.send(fd, request) catch { _ => {} }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        std.sys.Net.close_quiet(move fd)
+        "gone"
+    } catch { _ => "no connection" }
+}
+
+test "large files arrive on a server, whatever the sender does" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
+        Files.OnDisk, Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults
+    } {
+        defer { std.sys.Fs.remove_tree("/tmp/spatter-uploads-test-a") ?? (); std.sys.Fs.remove_tree(ALBUM) ?? () }
+        let folder = upload_folder("/tmp/spatter-uploads-test-a", "x")
+        let a = on_a_server(2, AppOptions { upload_folder: folder.clone(), secure_cookies: false })?
+        assert a[0].starts_with("HTTP/1.1 200") && a[0].ends_with(" sea.gif image/gif 21 x 1")
+        assert a[1].starts_with("HTTP/1.1 200") && a[1].ends_with(" sea.gif image/gif 21 - 0")
+        assert a[2].starts_with("HTTP/1.1 401")
+        assert a[3].starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200")
+        assert a[4].starts_with("HTTP/1.1 413")
+        assert a[5].starts_with("HTTP/1.1 400")
+        assert a[6].starts_with("HTTP/1.1 200")
+        assert a[7] == "gone"
+        assert a[8].starts_with("HTTP/1.1 200")
+        assert a[9] == "0 left"
+        // What was saved is there, byte for byte, and can be sent.
+        let name = a[0].split("\r\n\r\n")[1].split(" ")[0].clone()
+        assert std.sys.Fs.read_text("$ALBUM/$name")? == GIF
+        let sent = http.call(.Get, "/photos/$name")
+        assert sent.status == 200 && sent.content_type == "image/gif"
+        std.sys.Fs.write("$ALBUM/page.html", std.slice.to_vec(std.bytes.of_str("<script>")))?
+        let page = http.call(.Get, "/photos/page.html")
+        assert page.header("Content-Disposition") == .Some("attachment") && page.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "the temporary folder is private, and old files in it are deleted" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, Files.OnDisk, spatter.Base
+    } {
+        defer std.sys.Fs.remove_tree("/tmp/spatter-uploads-test-b") ?? ()
+        let folder = upload_folder("/tmp/spatter-uploads-test-b", "x")
+        AppState.configure(AppOptions { upload_folder: folder.clone() })
+        assert Files.prepare() == ""
+        assert std.sys.Fs.stat(folder)?.mode % 512 == 448
+        std.sys.Fs.write("$folder/${TEMP_START}young$TEMP_END", std.slice.to_vec(std.bytes.of_str("x")))?
+        std.sys.Fs.write("$folder/other", std.slice.to_vec(std.bytes.of_str("x")))?
+        std.sys.Fs.write("$folder/${TEMP_START}old$TEMP_END", std.slice.to_vec(std.bytes.of_str("x")))?
+        let long_ago = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 2 * HOUR_NS })
+        std.sys.Fs.set_times("$folder/${TEMP_START}old$TEMP_END", long_ago, long_ago)?
+        // One of an app that crashed, and one that just started.
+        let crashed = upload_folder("/tmp/spatter-uploads-test-b", "y")
+        let new = upload_folder("/tmp/spatter-uploads-test-b", "z")
+        assert make_folder(crashed) == "" && make_folder(new) == ""
+        std.sys.Fs.set_times(crashed, long_ago, long_ago)?
+        Files.clean()
+        assert std.sys.Fs.list(folder)?.len() == 2
+        assert !std.sys.Fs.exists(crashed)? && std.sys.Fs.exists(new)?
+        assert folder_problem("/tmp") != "" && folder_problem("$folder/other") != ""
+    }
+}
+
+@derive(spatter.Pages)
+priv service AlbumHome {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.mount(path: "/api")
+    fn data(mut r: http.At<AlbumApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/album/{id}")
+    fn album(id: u64, mut r: http.At<Album.Http.Routes>) -> http.Response
+
+    @http.post(path: "/plain")
+    fn plain() -> http.Response
+}
+
+priv layer AlbumHome.Real: AlbumHome needs { Album, AlbumApi, spatter.AppState, spatter.Arrivals, spatter.Csrf, spatter.Files, spatter.User, std.Log } {
+    fn home() -> html.Html { html"" }
+    fn data(mut r: http.At<AlbumApi.Http.Routes>) -> http.Response { AlbumApi.Http.handle(mut r) }
+    fn album(id: u64, mut r: http.At<Album.Http.Routes>) -> http.Response { Album.Http.handle(mut r) }
+    fn plain() -> http.Response { http.Response.text(200, "") }
+}
+
+priv fn sees_upload(routes: http.Router, path: str) -> bool { look_at(std.bytes.of_str("${upload_head(path, 100)}--sep"), routes, 8192) is .Upload { .. } }
+
+test "routes that take files are known, also in a mounted service" {
+    provide { AlbumHome.Real, AlbumHome.Http.App, Album.Real, AlbumApi.Real, spatter.Auth.Test, spatter.Defaults } {
+        let .Some(routes) = file_routes()? else { assert false; return }
+        for path in ["/album/7/photos", "/album/7/members/photos?x=1", "/api/api/photos"] { assert sees_upload(routes, path) }
+        for path in ["/plain", "/album/7/photos/new", "/photos", "/api/api/ping", "/"] { assert !sees_upload(routes, path) }
+        // Those the app really has are for workers, and nobody can open the others.
+        assert body_of(send_form("/api/api/photos", "${part("title", .None, "Sea")}${part("photo", .Some("a.gif"), GIF)}")) == "Sea: 21 bytes"
+        assert http.call(.Get, "$LIST_FILES/").status == 404
+    }
+    provide { spatter.Auth.Test, spatter.Defaults, NoFiles.Real, NoFiles.Http.App } { assert file_routes()? is .None }
+}
+
+@derive(spatter.Pages)
+priv service NoFiles {
+    @http.get(path: "/")
+    fn home() -> html.Html
+}
+priv layer NoFiles.Real: NoFiles { fn home() -> html.Html { html"" } }
+
+test "the start of an upload is only taken apart when it is beyond doubt" {
+    provide { Album.Real, Album.Http.App, spatter.Auth.Test, spatter.Defaults } {
+        let .Some(routes) = file_routes()? else { assert false; return }
+        assert sees_upload(routes, "/photos")
+        for more in ["Transfer-Encoding: chunked\r\n", "Content-Length: 100\r\n", "Content-Type: text/plain\r\n", "Expect: tea\r\n", " folded: x\r\n", "Bad Name: x\r\n", "nothing\r\n", "Upgrade: h2c\r\n"] {
+            assert look_at(std.bytes.of_str("${upload_head("/photos", 100, more)}--sep"), routes, 8192) is .Plain
+        }
+        let head = upload_head("/photos", 100, "Cookie: a=b\r\nX-Spatter-Upload: forged\r\nConnection: keep-alive\r\n")
+        for n in 1..head.len() { assert look_at(std.bytes.of_str(head[0..n]), routes, 8192) is .Part }
+        let .Upload { head: passed, start, body, waits } = look_at(std.bytes.of_str(head), routes, 8192) else { assert false; return }
+        assert passed == "POST /photos HTTP/1.1\r\nHost: x\r\nCookie: a=b\r\nContent-Type: multipart/form-data; boundary=sep"
+        assert start == head.len() && body == 100 && !waits
+        // A start that never ends is left to the server, which has a limit for it.
+        assert look_at(std.bytes.of_str("POST /photos HTTP/1.1\r\nX: ${"x".repeat(9000)}"), routes, 8192) is .Plain
+    }
+}
+
+test "the docs describe a form with files" {
+    provide { AlbumApi.Real, AlbumApi.Http.App, spatter.Defaults } {
+        AppState.configure(AppOptions { docs: true })
+        let doc = body_of(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"multipart/form-data\":{\"schema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":20},\"photo\":{\"type\":\"string\",\"format\":\"binary\"}")
+        assert doc.contains("\"required\":[\"title\",\"photo\"]")
+    }
+}

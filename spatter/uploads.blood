@@ -1,0 +1,510 @@
+/// Files that visitors send, and files sent to them.
+///
+/// Covers [[spatter.File]], [[file]], [[Files]], [[spatter.send_file]].
+namespace spatter
+
+/// A file someone sent with a form. It is in a private temporary folder until the request ends. Save
+/// it to keep it, with [[spatter.File.save]].
+///
+///     @derive(std.Json, spatter.FormFields)
+///     pub struct NewPhoto {
+///         pub title: Title,
+///         @spatter.file(max_mb: 5, types: "image/*")
+///         pub photo: spatter.File,
+///     }
+@derive(std.Json, Eq, Show)
+pub struct spatter.File {
+    /// Only means something while the request is handled.
+    pub id: str,
+    /// What the visitor calls it. Show it, but never use it as a path.
+    pub name: str,
+    /// In bytes.
+    pub size: u64,
+    /// What the file starts like, such as `image/jpeg`, whatever its name says. `""` when that isn't
+    /// known, which is also the case for plain text.
+    pub kind: str,
+}
+
+/// A file couldn't be saved or read. A handler that fails with it answers `500`.
+@derive(Eq, Show)
+pub struct spatter.File.Error { pub path: str, pub reason: str }
+
+impl http.Status for spatter.File.Error { fn status(e: Self) -> u16 { 500 } }
+
+/// Limits on a field that holds a [[spatter.File]]: `@spatter.file(max_mb: 5, types: "image/*")`.
+@deriver(spatter.derive_file, attrs: spatter.FileAttrs)
+pub trait file {}
+
+/// What `@spatter.file(..)` accepts.
+pub struct FileAttrs {
+    /// Largest file, in MB. Without it, `uploads.max_mb` counts.
+    pub max_mb: i64 = 0,
+    /// Kinds of files, with commas between them: `image/*, application/pdf`. Without it, any file is
+    /// fine. What counts is how the file starts, not its name.
+    pub types: str = "",
+}
+
+/// `@spatter.file` is written on fields and never derived.
+pub fn spatter.derive_file(s: std.meta.Schema) -> std.meta.DerivePlan {
+    .Refuse { field: "", reason: "write `@spatter.file(max_mb: 5)` on a field, not in `@derive(..)`" }
+}
+
+/// What `@spatter.file` says about one field.
+@derive(Eq, Show)
+pub struct spatter.internal.FileRule { pub name: str, pub max_mb: u64, pub types: str }
+
+pub fn spatter.internal.file_rule(name: str, max_mb: u64, types: str) -> spatter.internal.FileRule {
+    spatter.internal.FileRule { name: name.clone(), max_mb, types: types.clone() }
+}
+
+/// The part of [[FormFields]] that reads `@spatter.file`.
+@deriver(spatter.derive_file_rules, attr_owner: spatter.file, uses: [std.Option, std.Vec, spatter.internal.FileRule, spatter.internal.file_rule])
+pub trait spatter.internal.FileRules { fn file_rules() -> Vec<spatter.internal.FileRule> }
+
+/// A field that takes files, with its limits worked out.
+@derive(Eq, Show)
+pub struct FileLimit { pub name: str, pub max_bytes: u64, pub types: str, pub many: bool }
+
+/// Everything a form with files brought along. `status` is `0`, or what to answer when it couldn't be
+/// read. `problems` are field names, and what is wrong with the file there.
+@derive(Eq, Show)
+pub struct Received {
+    pub status: u16, pub fields: Vec<(str, str)>, pub files: Vec<(str, spatter.File)>, pub problems: Vec<(str, str)>,
+}
+
+/// Where files that visitors send are kept, and where files sent to them come from. A layer that saves
+/// or reads a [[spatter.File]], or calls [[spatter.send_file]], `needs { spatter.Files }`.
+///
+/// [[spatter.Base]] has one that keeps everything in memory, so tests need no disk: what they save
+/// can be sent, and is gone afterwards. [[spatter.Host]] puts the real one on top.
+pub service Files {
+    fn save(file: spatter.File, path: str) -> () fails { spatter.File.Error }
+    fn read(file: spatter.File) -> Vec<u8> fails { spatter.File.Error }
+    fn send(folder: str, name: str) -> http.Response
+    /// Puts the file that [[spatter.send_file]] named into `res`.
+    fn deliver(req: http.Request, res: http.Response) -> http.Response
+    /// Makes sure files can be kept. Gives what stands in the way, or `""`.
+    fn prepare() -> str
+    /// Reads the next piece of an upload that is still arriving. `false` when there is no more.
+    fn more(mut from: UploadReader) -> bool fails { Stopped }
+    /// Starts the file `id`, adds to it, and drops it. The first two give what went wrong, or `""`.
+    fn begin(id: str) -> str
+    fn add(id: str, piece: [u8]) -> str
+    fn drop(id: str) -> ()
+    /// Ends the request of the asking task: drops the files that nobody saved.
+    fn finish() -> ()
+    /// Drops what crashed copies of the app left behind, once an hour.
+    fn clean() -> ()
+}
+
+/// Keeps the file at `path`, which you choose. The folder has to exist. A file that is there already is
+/// never replaced.
+///
+///     photo.save("/srv/shop/photos/${photo.random_name()}")?
+///
+/// After that the file is yours, and can't be saved or read through this value again.
+pub fn spatter.File.save(f: spatter.File, path: str) needs { Files } fails { spatter.File.Error } { Files.save(f, path)? }
+
+/// The whole file, for example to store it somewhere else. It is held in memory.
+pub fn spatter.File.read(f: spatter.File) -> Vec<u8> needs { Files } fails { spatter.File.Error } { Files.read(f)? }
+
+/// A name nobody can guess, such as `9f2c41d0a87b3e65c1f0924ab7d8e311.jpg`. It ends in what the file
+/// is, or in nothing when that isn't known. The same file always gets the same name.
+pub fn spatter.File.random_name(f: spatter.File) -> str {
+    let name = hash_of("name ${f.id}")[0..32].clone()
+    let end = extension_of(f.kind)
+    if end == "" { name } else { "$name.$end" }
+}
+
+/// Answers with the file `name` in `folder`, whatever its size, for people your route has checked.
+/// With a name that leads out of the folder, or to nothing, the answer is `404`.
+///
+/// Pictures, audio, video, PDFs and plain text open in the browser. Anything else is downloaded, so
+/// that a page or script somebody uploaded never runs as part of your site. Browsers don't keep the
+/// file for others.
+pub fn spatter.send_file(folder: str, name: str) -> http.Response needs { Files } { Files.send(folder, name) }
+
+/// What the names of temporary files start and end with. Only such files are ever cleaned up.
+priv const TEMP_START: str = "spatter-"
+priv const TEMP_END: str = ".part"
+
+/// What the names of the folders for them start with.
+priv const FOLDER_START: str = "spatter-uploads-"
+
+/// How much of a file is looked at to tell what it is.
+priv const SNIFFED: u64 = 512
+
+/// The kind of file `first` is the start of, or `""`.
+priv fn kind_of_bytes(first: [u8]) -> str {
+    if first.len() >= 12 && first[4..8] == b"ftyp" {
+        let brand = std.bytes.to_str(first[8..12]) ?? ""
+        return match brand {
+            "avif" | "avis" => "image/avif",
+            "heic" | "heix" | "hevc" | "heim" | "heis" | "mif1" | "msf1" => "image/heic",
+            "M4A " | "M4B " => "audio/mp4",
+            "qt  " => "video/quicktime",
+            _ => "video/mp4",
+        }
+    }
+    if first.len() >= 4 && (first[0..4] == b"II*\0" || first[0..4] == b"MM\0*") { return "image/tiff" }
+    let found = std.mime.sniff(first).clone()
+    if KINDS.any({ k => k.0 == found }) { found } else { "" }
+}
+
+/// The kinds spatter can tell apart, and how the names of such files end.
+priv const KINDS: [(str, str); 21] = [
+    ("image/jpeg", "jpg"), ("image/png", "png"), ("image/gif", "gif"), ("image/webp", "webp"), ("image/avif", "avif"),
+    ("image/heic", "heic"), ("image/tiff", "tiff"), ("image/bmp", "bmp"), ("image/x-icon", "ico"), ("application/pdf", "pdf"),
+    ("application/zip", "zip"), ("application/gzip", "gz"), ("audio/mpeg", "mp3"), ("audio/mp4", "m4a"), ("audio/ogg", "ogg"),
+    ("audio/wav", "wav"), ("audio/flac", "flac"), ("video/mp4", "mp4"), ("video/webm", "webm"), ("video/quicktime", "mov"),
+    ("video/x-msvideo", "avi"),
+]
+
+priv fn extension_of(kind: str) -> str { for (k, end) in KINDS { if k == kind { return end.clone() } }; "" }
+
+priv fn list_of_types(types: str) -> Vec<str> { [t.trim().clone() for t in types.split(",") if t.trim() != ""] }
+
+priv fn matches_type(kind: str, wanted: str) -> bool {
+    if wanted.ends_with("/*") { kind.starts_with(wanted[0..wanted.len() - 1]) } else { kind == wanted }
+}
+
+/// Whether a file of `kind` is one of `types`, as `@spatter.file` has them.
+priv fn fits_types(kind: str, types: str) -> bool { types.trim() == "" || list_of_types(types).any({ t => matches_type(kind, t) }) }
+
+/// What to say about a file of the wrong kind: `must be an image or a PDF`.
+priv fn types_words(types: str) -> str {
+    let words: Vec<str> = []
+    for t in list_of_types(types) {
+        let word = match t {
+            "image/*" => "an image", "audio/*" => "an audio file", "video/*" => "a video", "application/pdf" => "a PDF",
+            _ => "a ${std.text.ascii_upper_str(extension_of(t))} file",
+        }
+        if !words.contains(word) { words.push(word) }
+    }
+    let last = words.len() - 1
+    if last == 0 { "must be ${words[0]}" } else { "must be ${std.text.join(words[0..last].to_vec(), ", ")} or ${words[last]}" }
+}
+
+priv const MB: u64 = 1048576
+
+priv fn size_words(bytes: u64) -> str { if bytes >= MB && bytes % MB == 0 { "${bytes / MB} MB" } else { "$bytes bytes" } }
+
+/// The limits of the fields of `T` that hold files. A `max_bytes` of `0` stands for `uploads.max_mb`.
+priv fn file_limits<T: FormShape>() -> Vec<FileLimit> {
+    let rules = FormShape.file_rules<T>()
+    let out: Vec<FileLimit> = []
+    for f in FormShape.form_fields<T>("") {
+        if f.kind != .File { continue }
+        let (max_mb, types) = match rules.find({ r => r.name == f.name }) { .Some(r) => (r.max_mb, r.types.clone()), .None => (0u64, "") }
+        out.push(FileLimit { name: f.name.clone(), max_bytes: max_mb * MB, types, many: f.many })
+    }
+    out
+}
+
+/// The note under which the path for [[Files.deliver]] is kept, and the header that says there is one.
+priv const SEND_MARK: str = "X-Spatter-Send"
+
+priv fn safe_parts(name: str) -> Option<Vec<str>> {
+    let parts = name.split("/")
+    for p in parts { if p == "" || p.starts_with(".") || p.contains("\\") || p.contains("\0") { return .None } }
+    .Some(parts)
+}
+
+/// Whether a browser may show a file of this type as part of the site.
+priv fn is_harmless(content_type: str) -> bool {
+    let kind = std.text.lower(content_type.split(";")[0].trim().clone())
+    if kind == "image/svg+xml" { return false }
+    kind.starts_with("image/") || kind.starts_with("audio/") || kind.starts_with("video/") || kind == "application/pdf" || kind == "text/plain"
+}
+
+/// The error for the app, and a line in the log, because the answer to the visitor doesn't say why.
+priv fn trouble_with(what: str, path: str, e: std.sys.IoError) -> spatter.File.Error needs { std.Log } {
+    std.Log.log(.Error, "spatter", "can't $what: ${e.kind.message()}", [.Str("path", path)])
+    spatter.File.Error { path: path.clone(), reason: e.kind.message() }
+}
+
+/// What `about` says as headers, put into `res`, the answer with a file.
+priv fn as_sent(move res: http.Response, about: http.Response) -> http.Response {
+    let out = move res
+    if out.status < 400 && out.status != 304 {
+        out = out.with_header("X-Content-Type-Options", "nosniff")
+        if !is_harmless(out.content_type) { out = out.with_header("Content-Disposition", "attachment") }
+    }
+    // What the handler said about its answer counts.
+    for line in without_header(about.headers, SEND_MARK).split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        out = out.with_header(line[0..colon].clone(), line[colon + 1..line.len()].trim().clone())
+    }
+    out
+}
+
+/// The answer that names a file for [[Files.deliver]].
+priv fn send_later(folder: str, name: str) -> http.Response needs { AppState } {
+    let key = AppState.unique()
+    AppState.keep("$SEND_MARK $key", "$folder\0$name")
+    http.Response.status(200).with_header(SEND_MARK, key)
+}
+
+/// The folder and the name in the answer of [[send_later]].
+priv fn to_deliver(res: http.Response) -> Option<(str, str)> needs { AppState } {
+    let key = res.header(SEND_MARK)?
+    let words = AppState.kept("$SEND_MARK $key")?.split("\0")
+    .Some((words[0].clone(), words[1].clone()))
+}
+
+/// A file in memory: one of the request that `job` handles, or one that was saved.
+priv struct HeldFile { priv job: u64, priv id: str, priv bytes: Vec<u8> }
+priv struct Held { priv temporary: Vec<HeldFile>, priv saved: Vec<(str, Vec<u8>)> }
+
+priv fn held_bytes(h: Held, id: str) -> Option<Vec<u8>> {
+    for f in h.temporary { if f.id == id { return .Some(f.bytes.clone()) } }
+    .None
+}
+
+priv fn saved_bytes(h: Held, path: str) -> Option<Vec<u8>> {
+    for (at, bytes) in h.saved { if at == path { return .Some(bytes.clone()) } }
+    .None
+}
+
+priv fn add_bytes(mut h: Held, id: str, piece: [u8]) {
+    for i in 0..h.temporary.len() { if h.temporary[i].id == id { for b in piece { h.temporary[i].bytes.push(b) } } }
+}
+
+/// What went wrong with saving `id` at `path`, or `""`.
+priv fn save_held(mut h: Held, id: str, path: str) -> str {
+    let .Some(bytes) = held_bytes(h, id) else { return GONE }
+    if saved_bytes(h, path) is .Some(_) { return "File exists" }
+    h.saved.push((path.clone(), bytes))
+    h.temporary.retain({ f => f.id != id })
+    ""
+}
+
+/// Keeps files in memory, for tests.
+pub layer Files.InMemory: Files needs { AppState } {
+    let held: std.sync.Mutex<Held> = std.sync.Mutex.new<Held>(Held { temporary: [], saved: [] })
+
+    fn save(file: spatter.File, path: str) -> () fails { spatter.File.Error } {
+        let trouble = held.with({ mut h => save_held(mut h, file.id, path) })
+        if trouble != "" { fail spatter.File.Error { path: path.clone(), reason: trouble } }
+    }
+    fn read(file: spatter.File) -> Vec<u8> fails { spatter.File.Error } {
+        let .Some(bytes) = held.with({ h => held_bytes(h, file.id) }) else { fail spatter.File.Error { path: "", reason: GONE } }
+        bytes
+    }
+    fn send(folder: str, name: str) -> http.Response {
+        if safe_parts(name) is .None || held.with({ h => saved_bytes(h, "$folder/$name") is .None }) { return http.Response.status_problem(404) }
+        send_later(folder, name)
+    }
+    fn deliver(_req: http.Request, res: http.Response) -> http.Response {
+        if res.header(SEND_MARK) is .None { return res.clone() }
+        let .Some((folder, name)) = to_deliver(res) else { return http.Response.status_problem(404) }
+        let .Some(bytes) = held.with({ h => saved_bytes(h, "$folder/$name") }) else { return http.Response.status_problem(404) }
+        let dots = name.split(".")
+        let kind = std.mime.from_extension(dots[dots.len() - 1]) ?? "application/octet-stream"
+        let sent = http.Response.bytes(200, bytes).with_header("Cache-Control", "private, no-cache")
+        sent.content_type = kind.clone()
+        as_sent(sent, res)
+    }
+    fn prepare() -> str { "" }
+    fn more(mut _from: UploadReader) -> bool fails { Stopped } { false }
+    fn begin(id: str) -> str {
+        let job = std.tasks.job_id()
+        held.with({ mut h => h.temporary.push(HeldFile { job, id: id.clone(), bytes: [] }) })
+        ""
+    }
+    fn add(id: str, piece: [u8]) -> str { held.with({ mut h => add_bytes(mut h, id, piece) }); "" }
+    fn drop(id: str) -> () { held.with({ mut h => h.temporary.retain({ f => f.id != id }) }) }
+    fn finish() -> () {
+        let job = std.tasks.job_id()
+        held.with({ mut h => h.temporary.retain({ f => f.job != job }) })
+    }
+    fn clean() -> () {}
+}
+
+/// Keeps files in a private folder within `uploads.temp`, or within the one the system has for temporary
+/// files. Part of [[spatter.Host]].
+pub layer Files.OnDisk: Files needs { Files, Arrivals, AppState, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    fn save(file: spatter.File, path: str) -> () fails { spatter.File.Error } {
+        let .Some(from) = Arrivals.stored(file.id) else { fail spatter.File.Error { path: path.clone(), reason: GONE } }
+        // This also takes the name, so that nobody else can meanwhile.
+        let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail trouble_with("save a file", path, e) }
+        std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.rename(from, path)? } catch { _ => {
+            // The two are on different disks.
+            let _ = std.sys.Fs.copy_file_with(from, path, std.sys.CopyOptions {}) catch { e => {
+                std.sys.Fs.remove(path) ?? ()
+                fail trouble_with("save a file", path, e)
+            } }
+            std.sys.Fs.remove(from) ?? ()
+        } }
+        Arrivals.unstore(file.id)
+    }
+
+    fn read(file: spatter.File) -> Vec<u8> fails { spatter.File.Error } {
+        let .Some(from) = Arrivals.stored(file.id) else { fail spatter.File.Error { path: "", reason: GONE } }
+        std.sys.Fs.read(from) catch { e => fail trouble_with("read a file", from, e) }
+    }
+
+    fn send(folder: str, name: str) -> http.Response {
+        if safe_parts(name) is .None { return http.Response.status_problem(404) }
+        let stat = std.sys.Fs.stat("$folder/$name") catch { _ => return http.Response.status_problem(404) }
+        if stat.kind is .File { send_later(folder, name) } else { http.Response.status_problem(404) }
+    }
+
+    fn deliver(req: http.Request, res: http.Response) -> http.Response {
+        if res.header(SEND_MARK) is .None { return res.clone() }
+        let .Some((folder, name)) = to_deliver(res) else { return http.Response.status_problem(404) }
+        let address = std.text.join([in_address(p) for p in name.split("/")], "/")
+        let reply = http.open_static_file(std.path.OsPath.from_str(folder), address, req, http.FileOptions {
+            index: .None, symlinks: .WithinRoot, redirect_trailing_slash: false, cache_control: .Some("private, no-cache"),
+        })
+        let out = match move reply {
+            .Reply(r) => r,
+            .File { head, file: fd, offset, len } => {
+                let modified: i64 = try { std.sys.Fs.stat_fd(fd)?.modified.ns } catch { _ => 0 }
+                if len > SENT_WHOLE && !head.is_head {
+                    std.sys.Fs.close_quiet(move fd)
+                    in_pieces(head, "$folder/$name", offset, len, modified)
+                } else { http.StaticReply.File { head, file: fd, offset, len }.into_response(std.u64.MAX) }
+            },
+        }
+        as_sent(out, res)
+    }
+
+    fn prepare() -> str { make_folder(temp_folder()) }
+    fn more(mut from: UploadReader) -> bool fails { Stopped } { read_more(mut from)? }
+
+    fn begin(id: str) -> str {
+        let folder = temp_folder()
+        let trouble = make_folder(folder)
+        if trouble != "" { return trouble }
+        let path = "$folder/$TEMP_START$id$TEMP_END"
+        let fd = std.sys.Fs.open(path, .CreateNew) catch { e => return "$path: ${e.kind.message()}" }
+        std.sys.Fs.close_quiet(move fd)
+        Arrivals.store(id, path)
+        ""
+    }
+    fn add(id: str, piece: [u8]) -> str {
+        let .Some(path) = Arrivals.stored(id) else { return GONE }
+        let fd = std.sys.Fs.open(path, .Append) catch { e => return "$path: ${e.kind.message()}" }
+        let trouble = ""
+        std.sys.Fs.write_all(fd, piece) catch { e => trouble = "$path: ${e.kind.message()}" }
+        std.sys.Fs.close_quiet(move fd)
+        trouble
+    }
+    fn drop(id: str) -> () {
+        if Arrivals.stored(id) is .Some(path) { std.sys.Fs.remove(path) ?? () }
+        Arrivals.unstore(id)
+    }
+    fn finish() -> () { for path in Arrivals.end_files() { std.sys.Fs.remove(path) ?? () } }
+
+    fn clean() -> () {
+        let now = std.sys.Clock.wall().ns
+        if !Arrivals.cleaning_time(now) { return }
+        let own = temp_folder()
+        let above = folder_above(own)
+        for e in std.sys.Fs.list(above) ?? [] {
+            if e.name.starts_with(FOLDER_START) { clean_folder("$above/${e.name}", "$above/${e.name}" == own, now) }
+        }
+    }
+}
+
+priv fn in_address(part: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, part)
+    out
+}
+
+priv fn temp_folder() -> str needs { AppState } {
+    let folder = AppState.options().upload_folder
+    if folder == "" { upload_folder("/tmp", AppState.options().seed) } else { folder }
+}
+
+priv const GONE: str = "the file was saved already, or its request is over"
+
+/// What is wrong with `folder`, or `""`. Where everybody can write, someone else could have made it.
+priv fn folder_problem(folder: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_link(folder)) is .Ok(_) { return "$folder is a link" }
+    let stat = std.sys.Fs.stat(folder) catch { e => return "$folder: ${e.kind.message()}" }
+    if !(stat.kind is .Dir) { return "$folder is not a folder" }
+    if stat.mode != 0 && stat.mode % 64 != 0 { return "others can read $folder" }
+    ""
+}
+
+/// The folder for uploads in `temp`. Every start of an app has one of its own, with a name nobody
+/// can know in advance: where everybody can write, someone else could have made it otherwise.
+priv fn upload_folder(temp: str, seed: str) -> str {
+    let above = if temp.len() > 1 && temp.ends_with("/") { temp[0..temp.len() - 1].clone() } else { temp.clone() }
+    "$above/$FOLDER_START${hash_of("uploads $seed")[0..16]}"
+}
+
+/// Deletes the files in `folder` that no request can be using any more, and `folder` as well when it
+/// is as old and empty, unless it is `own`.
+priv fn clean_folder(folder: str, own: bool, now: i64) needs { std.sys.Fs } {
+    if folder_problem(folder) != "" { return }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with(TEMP_START) || !e.name.ends_with(TEMP_END) { continue }
+        if is_old("$folder/${e.name}", now) { std.sys.Fs.remove("$folder/${e.name}") ?? () }
+    }
+    if !own && is_old(folder, now) { std.sys.Fs.remove(folder) ?? () }
+}
+
+/// Whether nothing was written to `path` for an hour. An upload that long ends before.
+priv fn is_old(path: str, now: i64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return false }
+    now - stat.modified.ns > HOUR_NS
+}
+
+priv fn folder_above(folder: str) -> str {
+    let parts = folder.split("/")
+    std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
+}
+
+/// Makes the temporary folder, which only this user can look into.
+priv fn make_folder(folder: str) -> str needs { std.sys.Fs } {
+    let above = folder_above(folder)
+    std.sys.Fs.make_dir_all(above) catch { e => return "$above: ${e.kind.message()}" }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { e => if !(e.kind is .Exists) { return "$folder: ${e.kind.message()}" } }
+    folder_problem(folder)
+}
+
+priv fn failed(status: u16) -> Received { Received { status, fields: [], files: [], problems: [] } }
+
+/// Reads the form in `req`. Asked again during the same request, it gives the same.
+priv fn receive_form(req: http.Request, limits: Vec<FileLimit>) -> Received needs { Arrivals, AppState, Files, std.Log } {
+    if Arrivals.received() is .Some(all) { return all }
+    let all = read_all(req, limits)
+    Arrivals.set_received(all)
+    all
+}
+
+priv fn read_all(req: http.Request, limits: Vec<FileLimit>) -> Received needs { Arrivals, AppState, Files, std.Log } {
+    let boundary = boundary_of(req.header("Content-Type") ?? "")
+    if boundary == "" { return failed(400) }
+    let options = AppState.options()
+    let known = [FileLimit { name: l.name.clone(), max_bytes: if l.max_bytes == 0 { options.upload_bytes } else { l.max_bytes }, types: l.types.clone(), many: l.many } for l in limits]
+    let token = req.header(UPLOAD_HEADER) ?? ""
+    let waits = Arrivals.find(token) is .Some(_)
+    let r = new_reader(if waits { token } else { "" })
+    r.bytes.push_bytes(req.body_bytes())
+    // Others have to get their turn, too.
+    if waits && !Arrivals.enter(options.uploads_at_once) { return failed(503) }
+    defer if waits { Arrivals.leave() }
+    try { read_parts(mut r, boundary, known, options.form_bytes)? } catch {
+        Stopped.Gone | Stopped.Malformed => failed(400),
+        Stopped.Slow => failed(408),
+        Stopped.TooLarge => failed(413),
+        Stopped.Disk { what } => { std.Log.log(.Error, "spatter", "can't keep a file: $what", []); failed(500) },
+    }
+}
+
+/// The answer to a form that couldn't be read.
+priv fn unreadable_form(status: u16) -> http.Response {
+    match status {
+        503 => http.problem(503, "Too many files are arriving at the moment").with_header("Retry-After", "10"),
+        413 => http.problem(413, "The form is too large"),
+        408 => http.problem(408, "The form took too long to arrive"),
+        500 => http.Response.status_problem(500),
+        _ => http.problem(400, "The form is not complete"),
+    }
+}

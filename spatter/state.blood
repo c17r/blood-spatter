@@ -8,7 +8,8 @@ namespace spatter
 /// An app that lists layers of its choice instead of those lists this one last.
 pub bundle spatter.Base = {
     Csrf.Checked, Message.InCookie, Auth.SignIns.NotKept, AppState.Memory, ErrorPage.Plain, std.Log.Null,
-    spatter.Jobs.Handlers.None, spatter.Jobs.Source.None
+    spatter.Jobs.Handlers.None, spatter.Jobs.Source.None,
+    Files.InMemory, Arrivals.Memory
 }
 
 /// Someone who signed in.
@@ -36,6 +37,14 @@ pub struct AppOptions {
     pub public_folder: str = "public",
     /// Differs every time the app starts, if pages should reload themselves then. Otherwise empty.
     pub refresh: str = "",
+    /// Largest file in a form, in bytes, for fields that don't say.
+    pub upload_bytes: u64 = 10485760,
+    /// Where files are kept until their request ends. Only this user may look into it.
+    pub upload_folder: str = "",
+    /// How many workers may read files at the same time.
+    pub uploads_at_once: u64 = 4,
+    /// Most text in a form that has files, in bytes.
+    pub form_bytes: u64 = 1048576,
 }
 
 /// What a request leaves behind: its `Set-Cookie` values, and whether its answer is only for whoever
@@ -138,33 +147,33 @@ priv fn cookie_name(line: str) -> str { line.split("=")[0].clone() }
 /// connections, so that none is dropped before it starts.
 priv const MOST_UNSENT: u64 = 16384
 
-priv struct Files { priv next: u64, priv all: std.Map<u64, Sending> }
+priv struct OpenFiles { priv next: u64, priv all: std.Map<u64, Sending> }
 
-priv fn add_file(mut f: Files, file: Sending) -> u64 {
+priv fn add_file(mut f: OpenFiles, file: Sending) -> u64 {
     f.next += 1
     let _ = f.all.insert(f.next, file.clone())
     if f.next > MOST_UNSENT { if f.all.get_cloned(f.next - MOST_UNSENT) is .Some(old) { if old.conn == 0 { let _ = f.all.remove(f.next - MOST_UNSENT) } } }
     f.next
 }
 
-priv fn move_on(mut f: Files, id: u64, conn: u64, count: u64) {
+priv fn move_on(mut f: OpenFiles, id: u64, conn: u64, count: u64) {
     let .Some(file) = f.all.get_cloned(id) else { return }
     file.at += count
     file.conn = conn
     if count == 0 || file.at >= file.end { let _ = f.all.remove(id) } else { let _ = f.all.insert(id, file) }
 }
 
-priv fn forget(mut f: Files, conn: u64) {
+priv fn forget(mut f: OpenFiles, conn: u64) {
     if f.all.is_empty() { return }
     let gone = [id for (id, file) in f.all.entries() if file.conn == conn]
     for id in gone { let _ = f.all.remove(id) }
 }
 
-priv struct AppStateData { priv counted: u64, priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str, priv files: Files }
+priv struct AppStateData { priv counted: u64, priv tasks: Vec<TaskState>, priv options: AppOptions, priv layers: Vec<str>, priv openapi: str, priv files: OpenFiles }
 
 pub layer AppState.Memory: AppState {
     let state: std.sync.Shared<std.sync.Mutex<AppStateData>> = std.sync.Shared.new_mutex<AppStateData>(
-        AppStateData { counted: 0, tasks: [], options: AppOptions {}, layers: [], openapi: "", files: Files { next: 0, all: std.Map.new<u64, Sending>() } }
+        AppStateData { counted: 0, tasks: [], options: AppOptions {}, layers: [], openapi: "", files: OpenFiles { next: 0, all: std.Map.new<u64, Sending>() } }
     )
 
     fn caller() -> Option<Caller> {
@@ -262,12 +271,14 @@ priv fn cookie_line(name: str, value: str, max_age: Option<u64>) -> str needs { 
     http.Cookie.format(name, value, http.CookieOptions { secure: AppState.options().secure_cookies, max_age }) ?? ""
 }
 
-/// Lets handlers set cookies, which sessions, messages and tokens for forms do. Part of
-/// [[spatter.Defaults]].
-pub layer RequestCookies: http.App needs { http.App, AppState } {
+/// Lets handlers set cookies, which sessions, messages and tokens for forms do, and use
+/// [[spatter.send_file]]. Part of [[spatter.Defaults]].
+pub layer RequestCookies: http.App needs { http.App, AppState, Arrivals, Files } {
     fn handle(mut req: http.Request) -> http.Response {
         let opened = open_request(req)
-        close_request(opened, http.App.handle(mut req))
+        let res = Files.deliver(req, http.App.handle(mut req))
+        if opened { Files.finish(); Arrivals.finish() }
+        close_request(opened, move res)
     }
     ..
 }

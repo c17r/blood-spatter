@@ -26,6 +26,7 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | User secrets | `.env` |
 | Razor Pages, `_Layout.cshtml` | a service with `@derive(spatter.Pages)`, and a function: see [Pages](pages.md) |
 | `[BindProperty]`, `ModelState`, tag helpers | `spatter.Form<..>` and `form.field(..)`: see [Forms and sessions](forms.md) |
+| `IFormFile`, `PhysicalFile(..)` | `spatter.File` and `spatter.send_file(..)`: see [Files](forms.md#files) |
 | Antiforgery | built in. Tokens are optional: `csrf.tokens` |
 | `HttpContext.Session` | `spatter.Session` |
 | `TempData` | `spatter.Message` |

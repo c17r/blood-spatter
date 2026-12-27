@@ -129,6 +129,7 @@ There is no styling. Use the classes `field` and `error` in your own CSS.
 | An enum of plain names | A list to choose from |
 | `Option<..>` | The same, and it may stay empty |
 | `Vec<..>` of an enum | A list to choose several from |
+| `spatter.File` | A [file](#files) to choose. A `Vec` of them takes several |
 
 Three things can follow the name:
 
@@ -144,8 +145,64 @@ To write the HTML yourself, use `form.text("title")` for what was typed and `for
 - Errors read "This must be 1 to 80 characters". `@spatter.validation(message: "Give it a title")` on the field says it your way.
 - Passwords are never sent back to the browser. This goes by the name of the field, or by `input: "password"`.
 - A required field that was left empty is an error, unless it is a `str` without a rule. An empty number or choice counts as not given, so it gets its default when it has one.
-- A form can't hold objects, and no files yet.
+- A form can't hold objects.
 - A name that doesn't exist shows up on the page as `spatter: this form has no field ..`.
+
+## Files
+
+People can send files with a form. It is an ordinary form, with no script:
+
+```blood
+@derive(std.Json, spatter.FormFields)
+pub struct NewPhoto {
+    pub title: Title,
+    @spatter.file(max_mb: 5, types: "image/*")
+    pub photo: spatter.File,
+}
+```
+
+```html
+<form method="post" enctype="multipart/form-data">
+```
+
+`form.field("photo")` writes the input. The form needs that `enctype`, or browsers leave the files out. An `Option<spatter.File>` may stay empty, and a `Vec<spatter.File>` holds up to 20.
+
+You decide where a file goes. The folder has to exist:
+
+```blood
+fn add(form: spatter.Form<NewPhoto>) -> http.Response fails { spatter.File.Error } {
+    let .Some(new) = form.value else { return spatter.page(new_photo_page(form), status: 422) }
+    let name = new.photo.random_name()
+    new.photo.save("/srv/shop/photos/$name")?
+    spatter.redirect("/photos/$name")
+}
+
+fn show(name: str) -> http.Response { spatter.send_file("/srv/shop/photos", name) }
+```
+
+The layer that does this `needs { spatter.Files }`.
+
+| | |
+|---|---|
+| `photo.save(path)` | Keeps the file at `path`. It never replaces one that is there |
+| `photo.read()` | The whole file, to store it somewhere else. It is held in memory |
+| `photo.random_name()` | A name nobody can guess, such as `9f2c41d0a87b3e65c1f0924ab7d8e311.jpg` |
+| `photo.name` | What the visitor calls it. Show it, but never use it in a path |
+| `photo.size`, `photo.kind` | Bytes, and what it is, such as `image/jpeg` |
+
+- **Until you save it, a file is in a private temporary folder.** Files you don't save are deleted when the request ends. What a crash leaves behind is deleted later.
+- **Size:** 10 MB for each file, unless the field has a `max_mb` or the app sets `uploads.max_mb`. The app never holds a file in memory as a whole.
+- **`types` goes by what is in a file**, not by its name. Spatter knows common images, audio, video, PDF and ZIP. It can't recognize text, so SVG, HTML and CSV can't be in `types`, and have an empty `kind`. Word and Excel files count as `application/zip`.
+- **The start of a file can lie.** Someone can make a file that begins like a picture and isn't one. Spatter doesn't look for viruses either.
+- **After an error, people have to choose their files again.** Browsers don't let anyone fill that in for them.
+- **Don't save into `public`.** Everybody can read everything there, and an uploaded page would run as part of your site.
+- **`spatter.send_file(folder, name)`** goes in a route of your own, so you decide who may see a file. A `name` that leads out of the folder gets `404`. Images, audio, video, PDF and plain text open in the browser. Everything else is downloaded.
+
+An API takes files in the same way, with `@http.form(photo)` and `photo: NewPhoto`. What is wrong comes back as JSON, with `422`. The generated client can't send files.
+
+A service that mounts one that takes files needs what that one needs: `spatter.AppState`, `spatter.Arrivals`, `spatter.Files`, `std.Log`, and for pages `spatter.Csrf`.
+
+In tests, `spatter.Defaults` keeps files in memory. What a test saves, `spatter.send_file` finds.
 
 ## Requests from other sites
 

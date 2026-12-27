@@ -73,26 +73,27 @@ pub fn spatter.internal.refuse<T: std.Json>(req: http.Request, noun: str, invali
 }
 
 priv fn refusal(body: [u8], whole: str, invalid: Vec<Invalid>) -> http.Response {
+    if body.len() == 0 { return refused_fields("The request needs a JSON body.", []) }
+    if !is_json(body) { return refused_fields("The request body is not valid JSON.", []) }
+    refused_fields(if invalid.is_empty() { "The request body $whole." } else { "" }, invalid)
+}
+
+/// A `422` that says `detail`, unless that is `""`, and what is wrong with each field.
+priv fn refused_fields(detail: str, invalid: Vec<Invalid>) -> http.Response {
     let problem = http.ProblemDetails.from_status(422)
+    if detail != "" { problem.detail = detail.clone() }
     let errors: std.Map<str, Vec<str>> = std.Map.new()
-    if body.len() == 0 {
-        problem.detail = "The request needs a JSON body."
-    } else if !is_json(body) {
-        problem.detail = "The request body is not valid JSON."
-    } else {
-        if invalid.is_empty() { problem.detail = "The request body $whole." }
-        for i in invalid {
-            if errors.len() >= MAX_INVALID {
-                problem.detail = "Only the first $MAX_INVALID invalid fields are listed."
-                break
-            }
-            if i.path.is_empty() {
-                problem.detail = "The request body ${i.message}."
-            } else {
-                let all = errors.lookup(i.path) ?? []
-                all.push(i.message.clone())
-                errors.insert(i.path.clone(), all)
-            }
+    for i in invalid {
+        if errors.len() >= MAX_INVALID {
+            problem.detail = "Only the first $MAX_INVALID invalid fields are listed."
+            break
+        }
+        if i.path.is_empty() {
+            problem.detail = "The request body ${i.message}."
+        } else {
+            let all = errors.lookup(i.path) ?? []
+            all.push(i.message.clone())
+            errors.insert(i.path.clone(), all)
         }
     }
     http.Response.problem_json(422, InvalidBody { problem, errors })

@@ -30,6 +30,7 @@ Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), w
 | Eloquent | SQL, with rows as structs |
 | Blade views and layouts | functions that return HTML, or files in `templates/`: see [Pages](pages.md) |
 | `$errors`, `old('title')`, `@error` | `form.field("title")`, or `form.error(..)` and `form.text(..)`: see [Forms and sessions](forms.md) |
+| `$request->file('photo')->store(..)` | `photo.save(..)`, in a folder you choose: see [Files](forms.md#files) |
 | `@csrf` | built in. Tokens are optional: `csrf.tokens` |
 | `session(['cart' => $cart])` | `spatter.Session.set("cart", cart)` |
 | `->with('status', 'Saved!')` | `spatter.Message.set("Saved!")` |

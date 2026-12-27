@@ -18,7 +18,10 @@ pub enum CsrfAnswer { Fine, OtherSite, NoToken, OldToken }
 pub service Csrf {
     /// The token for forms on the page being made, or `""` when `csrf.tokens` is off.
     fn token() -> str
-    fn check(req: http.Request, endpoint: str) -> CsrfAnswer
+    /// Whether `req` comes from this site.
+    fn check_site(req: http.Request, endpoint: str) -> CsrfAnswer
+    /// Whether `token`, which came with `req`, is the right one.
+    fn check_token(req: http.Request, token: str, endpoint: str) -> CsrfAnswer
 }
 
 /// The name of the field and the header that hold a token.
@@ -65,13 +68,16 @@ pub layer Csrf.Checked: Csrf needs { AppState, std.Log } {
         http.Cookie.sign(std.bytes.of_str(signing_key()), token_claim(id))
     }
 
-    fn check(req: http.Request, endpoint: str) -> CsrfAnswer {
+    fn check_site(req: http.Request, endpoint: str) -> CsrfAnswer {
         if !from_this_site(req) {
             std.Log.log(.Warn, "spatter", "refused a request from another site", [.Str("endpoint", endpoint)])
             return .OtherSite
         }
+        .Fine
+    }
+
+    fn check_token(req: http.Request, token: str, endpoint: str) -> CsrfAnswer {
         if !AppState.options().csrf_tokens { return .Fine }
-        let token = token_in(req)
         if token == "" {
             std.Log.log(.Warn, "spatter", "refused a request without a token: put spatter.csrf_token() in the form", [.Str("endpoint", endpoint)])
             return .NoToken
@@ -82,9 +88,16 @@ pub layer Csrf.Checked: Csrf needs { AppState, std.Log } {
     }
 }
 
-/// The answer to a request that another site made or that lacks its token, or `None` to go ahead.
-pub fn spatter.internal.other_site(req: http.Request, endpoint: str) -> Option<http.Response> needs { Csrf } {
-    match Csrf.check(req, endpoint) {
+/// The answer to a request that another site made or that lacks its token, or `None` to go ahead. A
+/// form with files has its token checked later, by `spatter.internal.read_upload`, because all of
+/// the form has to arrive for that. Strangers are refused in between.
+pub fn spatter.internal.other_site(req: http.Request, endpoint: str, has_files: bool) -> Option<http.Response> needs { Csrf } {
+    let answer = Csrf.check_site(req, endpoint)
+    refused_by(if answer == .Fine && !has_files { Csrf.check_token(req, token_in(req), endpoint) } else { answer })
+}
+
+priv fn refused_by(answer: CsrfAnswer) -> Option<http.Response> {
+    match answer {
         .Fine => .None,
         .OtherSite | .NoToken => .Some(http.Response.status_problem(403)),
         .OldToken => .Some(http.Response.html(403, plain_page("This page is out of date", "Go back, reload it and try again."))),

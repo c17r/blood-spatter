@@ -34,7 +34,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.RequestLog` | Logs each request and answers with `X-Request-Id`. Anything a handler logs through `std.Log` carries the same ID |
 | `spatter.SecurityHeaders` | Adds `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` unless the app set them |
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457). Browsers get a [page](../docs/pages.md#errors) |
-| `spatter.RequestCookies` | Lets handlers set cookies. [Sessions, messages and tokens in forms](../docs/forms.md) need it |
+| `spatter.RequestCookies` | Lets handlers set cookies and [send files](../docs/forms.md#files). [Sessions, messages and tokens in forms](../docs/forms.md) need it |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
 | `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
@@ -241,7 +241,7 @@ Sources, where later ones win and every file is optional:
 |---|---|---|
 | `server.port` | `8080` | `PORT` works too |
 | `server.address` | `127.0.0.1` | Use `0.0.0.0` in a container |
-| `server.max_body` | `1048576` | Largest request body, in bytes. More is refused with `413` |
+| `server.max_body` | `1048576` | Largest request body, in bytes. More is refused with `413`. A form with [files](../docs/forms.md#files) may be larger |
 | `server.max_head` | `8192` | Bytes for the address and all headers of a request, cookies included. More is refused with `431`, or `414` when the address alone is too long |
 | `server.max_headers` | `32` | Headers in one request. More is refused with `431` |
 | `server.workers` | 4 for each processor, at least 8 | How many requests are handled at a time |
@@ -261,6 +261,8 @@ Sources, where later ones win and every file is optional:
 | `docs.title` | `API` | Name of the API in its docs |
 | `docs.version` | `1.0.0` | Version of the API in its docs |
 | `public.folder` | `public` | Folder that `spatter.PublicFiles` serves |
+| `uploads.max_mb` | `10` | Largest file in a form, in MB, unless its field has a limit of its own |
+| `uploads.temp` | the system's | Folder in which files are kept while their request is handled |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 

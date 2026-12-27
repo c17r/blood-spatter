@@ -169,6 +169,8 @@ function control(id, schema, required) {
   const type = resolve(plain(schema).schema);
   const choices = type.enum || (type.type === 'boolean' ? ['true', 'false'] : null);
   if (choices) return el('select', { id }, required ? [] : el('option', { value: '' }, ''), choices.map(c => el('option', { value: c }, c)));
+  if (type.format === 'binary') return el('input', { id, type: 'file', required });
+  if (type.type === 'array' && type.items && type.items.format === 'binary') return el('input', { id, type: 'file', multiple: true });
   return el('input', { id, autocomplete: 'off', spellcheck: 'false', required });
 }
 
@@ -191,7 +193,7 @@ function tryIt(method, path, op) {
   };
   for (const p of op.parameters || []) if (p.in !== 'cookie') add(p.in, p.name, p.schema, p.required, p['x-rest']);
   const content = op.requestBody ? op.requestBody.content : {};
-  const json = content['application/json'], fielded = content['application/x-www-form-urlencoded'];
+  const json = content['application/json'], fielded = content['multipart/form-data'] || content['application/x-www-form-urlencoded'];
   let text;
   if (fielded) for (const [name, schema] of Object.entries(fielded.schema.properties || {})) add('form', name, schema, (fielded.schema.required || []).includes(name));
   else if (op.requestBody) {
@@ -204,17 +206,20 @@ function tryIt(method, path, op) {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     let url = path;
-    const query = new URLSearchParams(), headers = {}, sent = new URLSearchParams();
+    const query = new URLSearchParams(), headers = {}, sent = new URLSearchParams(), files = new FormData();
     for (const { place, name, input, rest } of inputs) {
       if (place === 'path') { url = url.replace('{' + name + '}', () => rest ? input.value.split('/').map(encodeURIComponent).join('/') : encodeURIComponent(input.value)); continue; }
       if (input.value === '') continue;
       if (place === 'query') query.append(name, input.value);
       if (place === 'header') headers[name] = input.value;
-      if (place === 'form') sent.append(name, input.value);
+      if (place === 'form' && input.type === 'file') for (const file of input.files) files.append(name, file);
+      else if (place === 'form') { sent.append(name, input.value); files.append(name, input.value); }
     }
     if (token) headers['Authorization'] = 'Bearer ' + token;
     let body;
-    if (fielded) { body = sent.toString(); headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+    // The browser writes the header itself for a form with files, because only it knows the boundary.
+    if (content['multipart/form-data']) body = files;
+    else if (fielded) { body = sent.toString(); headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
     if (text) { body = text.value; headers['Content-Type'] = json ? 'application/json' : 'application/octet-stream'; }
     send.disabled = true;
     try {

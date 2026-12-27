@@ -1,0 +1,339 @@
+/// Letting large files in without holding them in memory.
+///
+/// `http` reads a whole request into memory before anyone sees it. For a route that takes files,
+/// [[Intake]] stands between `http` and the connection. It passes on the start of such a request at
+/// once, says in a header where the rest is, and leaves that on the connection. The worker that
+/// handles the request reads it from there, straight into a file, and only after the checks for who
+/// may send one.
+///
+/// Covers [[Arrivals]].
+namespace spatter
+
+/// The header that names an upload to the worker. What a visitor sends under this name is dropped,
+/// and nobody can guess a name that means something.
+priv const UPLOAD_HEADER: str = "X-Spatter-Upload"
+
+/// A prefix no app uses. On a router builder it asks for routes that say whether they take files, by
+/// the plan `.Spool`. `http` accepts that plan, but then reads into memory all the same.
+priv const LIST_FILES: str = "/.spatter.files"
+
+/// How many bytes [[Intake]] may add to the start of a request, and how many headers.
+priv const ADDED_HEAD: u64 = 160
+priv const ADDED_HEADERS: u64 = 2
+
+/// An upload whose rest is still on its connection.
+@derive(Copy)
+pub struct Upload {
+    pub fd: i32,
+    /// Bytes nobody has read yet.
+    pub left: u64,
+    /// Whether the sender waits for a word before it sends the rest.
+    pub waits: bool,
+    /// Whether a worker is busy with it, and `http` therefore can't close the connection.
+    pub claimed: bool = false,
+    /// Whether `http` wanted to close the connection meanwhile.
+    pub dropped: bool = false,
+}
+
+/// What the connection loop and the workers know about uploads. Part of [[spatter.Base]].
+pub shareable service Arrivals {
+    /// The start of a request on `fd` that isn't complete yet. Taking it forgets it.
+    fn take_start(fd: i32) -> Vec<u8>
+    fn keep_start(fd: i32, start: Vec<u8>) -> ()
+    fn offer(token: str, upload: Upload) -> ()
+    /// Whether the bytes on `fd` belong to an upload, so that `http` has to wait.
+    fn is_busy(fd: i32) -> bool
+    /// Says that `http` closes `fd`. `true` when a worker still needs it, and will close it.
+    fn closing(fd: i32) -> bool
+    /// Makes the upload the caller's. `false` when there is none, or its connection is gone.
+    fn claim(token: str) -> bool
+    fn find(token: str) -> Option<Upload>
+    fn read(token: str, count: u64) -> ()
+    fn answered(token: str) -> ()
+    /// Ends an upload. `true` when the caller has to close its connection.
+    fn let_go(token: str) -> bool
+    /// Takes one of `most` places for reading an upload. Give it back with `leave`.
+    fn enter(most: u64) -> bool
+    fn leave() -> ()
+    /// What the request that the asking task handles brought along.
+    fn received() -> Option<Received>
+    fn set_received(all: Received) -> ()
+    fn stored(id: str) -> Option<str>
+    fn store(id: str, path: str) -> ()
+    /// Forgets a file, because it isn't in the temporary folder any more.
+    fn unstore(id: str) -> ()
+    /// Forgets the files of the request that the asking task handles, and gives their paths.
+    fn end_files() -> Vec<str>
+    /// Ends the request of the asking task.
+    fn finish() -> ()
+    /// Whether an hour has passed since this last said so.
+    fn cleaning_time(now_ns: i64) -> bool
+}
+
+priv struct StoredFile { priv job: u64, priv id: str, priv path: str }
+
+priv struct ArrivalsData {
+    priv starts: Vec<(i32, Vec<u8>)>, priv uploads: Vec<(str, Upload)>, priv reading: u64,
+    priv received: Vec<(u64, Received)>, priv files: Vec<StoredFile>, priv cleaned: Option<i64>,
+}
+
+priv fn take_start_of(mut d: ArrivalsData, fd: i32) -> Vec<u8> {
+    for i in 0..d.starts.len() {
+        if d.starts[i].0 == fd {
+            let out = d.starts[i].1.clone()
+            d.starts.retain({ s => s.0 != fd })
+            return out
+        }
+    }
+    []
+}
+
+priv fn upload_at(d: ArrivalsData, token: str) -> Option<u64> {
+    for i in 0..d.uploads.len() { if d.uploads[i].0 == token { return .Some(i) } }
+    .None
+}
+
+priv fn close_upload(mut d: ArrivalsData, fd: i32) -> bool {
+    d.starts.retain({ s => s.0 != fd })
+    for i in 0..d.uploads.len() {
+        if d.uploads[i].1.fd != fd { continue }
+        if d.uploads[i].1.claimed { d.uploads[i].1.dropped = true; return true }
+    }
+    d.uploads.retain({ u => u.1.fd != fd })
+    false
+}
+
+priv fn end_upload(mut d: ArrivalsData, token: str) -> bool {
+    let .Some(i) = upload_at(d, token) else { return false }
+    let dropped = d.uploads[i].1.dropped
+    d.uploads.retain({ u => u.0 != token })
+    dropped
+}
+
+priv const HOUR_NS: i64 = 3600000000000
+
+pub layer Arrivals.Memory: Arrivals {
+    let state: std.sync.Shared<std.sync.Mutex<ArrivalsData>> = std.sync.Shared.new_mutex<ArrivalsData>(
+        ArrivalsData { starts: [], uploads: [], reading: 0, received: [], files: [], cleaned: .None }
+    )
+
+    fn take_start(fd: i32) -> Vec<u8> { std.sync.Shared.with_mutex(state, { mut d => take_start_of(mut d, fd) }) }
+    fn keep_start(fd: i32, start: Vec<u8>) -> () { std.sync.Shared.with_mutex(state, { mut d => d.starts.push((fd, start.clone())) }) }
+    fn offer(token: str, upload: Upload) -> () { std.sync.Shared.with_mutex(state, { mut d => d.uploads.push((token.clone(), upload)) }) }
+    fn is_busy(fd: i32) -> bool { std.sync.Shared.with_mutex(state, { d => d.uploads.any({ u => u.1.fd == fd }) }) }
+    fn closing(fd: i32) -> bool { std.sync.Shared.with_mutex(state, { mut d => close_upload(mut d, fd) }) }
+    fn claim(token: str) -> bool {
+        std.sync.Shared.with_mutex(state, { mut d =>
+            match upload_at(d, token) { .Some(i) => { d.uploads[i].1.claimed = true; true }, .None => false }
+        })
+    }
+    fn find(token: str) -> Option<Upload> {
+        std.sync.Shared.with_mutex(state, { d => match upload_at(d, token) { .Some(i) => .Some(d.uploads[i].1), .None => .None } })
+    }
+    fn read(token: str, count: u64) -> () {
+        std.sync.Shared.with_mutex(state, { mut d => if upload_at(d, token) is .Some(i) { d.uploads[i].1.left -= std.num.min(count, d.uploads[i].1.left) } })
+    }
+    fn answered(token: str) -> () {
+        std.sync.Shared.with_mutex(state, { mut d => if upload_at(d, token) is .Some(i) { d.uploads[i].1.waits = false } })
+    }
+    fn let_go(token: str) -> bool { std.sync.Shared.with_mutex(state, { mut d => end_upload(mut d, token) }) }
+    fn enter(most: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut d => if d.reading >= most { false } else { d.reading += 1; true } })
+    }
+    fn leave() -> () { std.sync.Shared.with_mutex(state, { mut d => if d.reading > 0 { d.reading -= 1 } }) }
+    fn received() -> Option<Received> {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { d => match d.received.find({ r => r.0 == job }) { .Some(r) => .Some(r.1.clone()), .None => .None } })
+    }
+    fn set_received(all: Received) -> () {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut d => d.received.push((job, all.clone())) })
+    }
+    fn stored(id: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state, { d => match d.files.find({ f => f.id == id }) { .Some(f) => .Some(f.path.clone()), .None => .None } })
+    }
+    fn store(id: str, path: str) -> () {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut d => d.files.push(StoredFile { job, id: id.clone(), path: path.clone() }) })
+    }
+    fn unstore(id: str) -> () { std.sync.Shared.with_mutex(state, { mut d => d.files.retain({ f => f.id != id }) }) }
+    fn finish() -> () {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut d => d.received.retain({ r => r.0 != job }) })
+    }
+    fn end_files() -> Vec<str> {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { mut d =>
+            let left = [f.path.clone() for f in d.files if f.job == job]
+            d.files.retain({ f => f.job != job })
+            left
+        })
+    }
+    fn cleaning_time(now_ns: i64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut d =>
+            let due = match d.cleaned { .Some(last) => now_ns - last >= HOUR_NS, .None => true }
+            if due { d.cleaned = .Some(now_ns) }
+            due
+        })
+    }
+}
+
+/// Which routes of the app take files, or `None` when there are none.
+priv fn file_routes() -> Option<http.Router> needs { http.App } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    b.push_prefix(LIST_FILES)?
+    http.App.routes(mut b)?
+    let all = b.compile()?
+    let found = [i for i in 0..all.len() if match all.policy(i.to_u32()) { .Some(p) => p.body_plan is .Spool { .. }, .None => false }]
+    if !found.is_empty() { .Some(move all) } else { .None }
+}
+
+/// What the first bytes of a request turn out to be.
+priv enum Start {
+    /// Nothing special, or not for [[Intake]] to judge.
+    Plain,
+    /// More of it is needed to tell.
+    Part,
+    /// A file is coming: what `http` gets to see, without the empty line at the end, how long the start
+    /// of the request was, and how long its body is.
+    Upload { head: str, start: u64, body: u64, waits: bool },
+}
+
+/// Whether `bytes` begin with one of the methods that send something, as far as they go.
+priv fn may_send(bytes: [u8]) -> bool {
+    for method in ["POST ", "PUT ", "PATCH "] {
+        let m = std.bytes.of_str(method)
+        let n = std.num.min(m.len(), bytes.len())
+        if bytes[0..n] == m[0..n] { return true }
+    }
+    false
+}
+
+/// Where the empty line that ends the start of a request is, or `None`.
+priv fn end_of_head(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '\r')
+        if at + 4 > bytes.len() { return .None }
+        if bytes[at + 1] == '\n' && bytes[at + 2] == '\r' && bytes[at + 3] == '\n' { return .Some(at) }
+        at += 1
+    }
+}
+
+priv fn method_of(name: str) -> Option<http.Method> {
+    match name { "POST" => .Some(.Post), "PUT" => .Some(.Put), "PATCH" => .Some(.Patch), _ => .None }
+}
+
+/// Judges the start of a request. Anything out of the ordinary is left to `http`, which refuses what
+/// is wrong, so the two can't disagree about where a request ends.
+priv fn look_at(bytes: [u8], routes: http.Router, most: u64) -> Start {
+    if !may_send(bytes) { return .Plain }
+    let .Some(end) = end_of_head(bytes) else { return if bytes.len() > most { .Plain } else { .Part } }
+    let text = std.bytes.to_str(bytes[0..end]) catch { _ => return .Plain }
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[2] != "HTTP/1.1" { return .Plain }
+    let .Some(method) = method_of(words[0]) else { return .Plain }
+
+    let head = "${lines[0]}"
+    let length: Option<u64> = .None
+    let kind: Option<str> = .None
+    let waits = false
+    for line in lines[1..lines.len()] {
+        let colon = line.find(":") catch { _ => return .Plain }
+        let name = std.text.lower(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "" || name.contains(" ") || name.contains("\t") { return .Plain }
+        match name {
+            "transfer-encoding" | "upgrade" => return .Plain,
+            "content-length" => {
+                if length is .Some(_) || value == "" || !std.bytes.of_str(value).all({ b => b >= '0' && b <= '9' }) { return .Plain }
+                length = .Some(std.text.parse_u64(value) catch { _ => return .Plain })
+                continue
+            },
+            "expect" => { waits = std.text.lower(value) == "100-continue"; if !waits { return .Plain }; continue },
+            "connection" | "x-spatter-upload" => continue,
+            "content-type" => { if kind is .Some(_) { return .Plain }; kind = .Some(value) },
+            _ => {},
+        }
+        head.push("\r\n$line")
+    }
+    let .Some(body) = length else { return .Plain }
+    // What is here already can be read the usual way.
+    if boundary_of(kind ?? "") == "" || bytes.len() - end - 4 >= body { return .Plain }
+
+    let path = words[1].split("?")[0].clone()
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let whole = "$LIST_FILES$path"
+    let takes_files = match routes.match_bytes(method, whole, mut spans) {
+        .Found { index, .. } => match routes.policy(index.to_u32()) { .Some(p) => p.body_plan is .Spool { .. }, .None => false },
+        _ => false,
+    }
+    if takes_files { .Upload { head, start: end + 4, body, waits } } else { .Plain }
+}
+
+/// Watches connections for uploads. Without `routes` it only passes everything on.
+priv layer Intake(routes: Option<http.Router>, most: u64): std.sys.Net needs { std.sys.Net, Arrivals, AppState } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let .Some(all) = routes else { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        let raw = fd.borrow().raw_fd()
+        if Arrivals.is_busy(raw) { fail std.sys.io(.WouldBlock, "upload") }
+        // Something is there already, so this isn't the start of a request.
+        if into.len() > 0 { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+
+        let start = Arrivals.take_start(raw)
+        into.push_bytes(start)
+        let got = std.sys.Net.recv_upto(fd, mut into, max_bytes) catch { e => {
+            into.clear()
+            if !start.is_empty() { Arrivals.keep_start(raw, start) }
+            fail e
+        } }
+        if got == 0 { return into.len() }
+        match look_at(into.view_of(), all, most) {
+            .Plain => {},
+            .Part => {
+                Arrivals.keep_start(raw, std.slice.to_vec(into.view_of()))
+                into.clear()
+                fail std.sys.io(.WouldBlock, "upload")
+            },
+            .Upload { head, start: from, body, waits } => {
+                let here = std.slice.to_vec(into.view_of()[from..into.len()])
+                let token = AppState.unique()
+                Arrivals.offer(token, Upload { fd: raw, left: body - here.len(), waits })
+                into.clear()
+                // The connection ends after the answer. That way it doesn't matter if some of the
+                // body is never read.
+                into.push_bytes(std.bytes.of_str("$head\r\n$UPLOAD_HEADER: $token\r\nContent-Length: ${here.len()}\r\nConnection: close\r\n\r\n"))
+                into.push_bytes(here)
+            },
+        }
+        into.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if Arrivals.closing(fd.borrow().raw_fd()) { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close(move fd)? }
+    }
+    ..
+}
+
+/// How long the rest of an upload that nobody wanted is read and thrown away. Browsers only show the
+/// answer once they could send everything.
+priv const DISCARD_NS: u64 = 5000000000
+
+/// Ends the upload `token`, whatever is left of it.
+priv fn end_reading(token: str) needs { AppState, Arrivals, std.sys.Clock, std.sys.Net } {
+    let start = std.perf.now_ns()
+    let r = new_reader(token)
+    // Whoever still waits for a word to send the rest gets the answer in place of it.
+    // Only as many as may be read at a time, or strangers could keep every worker busy this way.
+    let unread = match Arrivals.find(token) { .Some(u) => u.left > 0 && !u.waits, .None => false }
+    if unread && Arrivals.enter(AppState.options().uploads_at_once) {
+        while std.perf.now_ns() - start < DISCARD_NS {
+            r.bytes.clear()
+            if !(read_more(mut r) catch { _ => false }) { break }
+        }
+        Arrivals.leave()
+    }
+    if Arrivals.find(token) is .Some(u) {
+        if Arrivals.let_go(token) { std.sys.Net.close_quiet(std.os.from_raw(u.fd)) }
+    }
+}

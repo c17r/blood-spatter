@@ -232,7 +232,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | Sign-in page | Strangers who open a protected page go to it, and back afterwards |
 | One-time messages | "Saved!" after a redirect, in a small signed cookie. They don't need sessions |
 | Ending sign-ins | An option: the app keeps a list of sign-ins, so one can be ended early, or all of someone's |
-| Uploads | A size limit and allowed types per endpoint. Files go to a folder, under random names |
+| Uploads | Files are fields of a form, with a size limit and allowed types for each. The app decides where they go. [Details](#uploads) |
 | Live updates | From server to browser (server-sent events). WebSockets come later |
 | Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash. [Details](#background-jobs) |
 | Response caching | Per endpoint, in memory, never for signed-in callers |
@@ -243,8 +243,8 @@ Uses Blood's `html` package, which is new in 0.0.23.
 
 6. Several requests at a time (**done**), new Blood release (**done**)
 7. Pages as code, layouts, static files, template files (**done**)
-8. Forms, CSRF protection, sessions
-9. Background jobs (**done** early, because they don't need the new release), uploads
+8. Forms, CSRF protection, sessions (**done**)
+9. Background jobs (**done** early, because they don't need the new release), uploads (**done**)
 10. Live updates, response caching
 11. Site starter and guides
 
@@ -319,7 +319,35 @@ fn add(form: spatter.Form<NewTodo>) -> http.Response {
 | Ending sign-ins | With `spatter.sql.SignIns`, `spatter.Auth.sign_ins("ada")` lists the cookie sign-ins of a person, and `spatter.Auth.sign_out_everywhere("ada")` ends them. It costs a query per signed-in request. Tokens aren't covered |
 | The secret | `app.secret` signs sign-ins and tokens in forms. It was called `auth.secret`. One-time messages use it too, and otherwise a random key that is new every time the app starts |
 
-Not included: forms with data inside data, and file uploads, which come next.
+Not included: forms with data inside data.
+
+### Uploads
+
+A file is a field of a form, and a plain `<input type="file">` is enough to send it:
+
+```blood
+@derive(std.Json, spatter.FormFields)
+pub struct NewProfile {
+    pub name: Name,
+    @spatter.file(max_mb: 5, types: "image/*")
+    pub photo: spatter.File,
+}
+```
+
+| Topic | What happens |
+|---|---|
+| Fields | `Option<spatter.File>` may stay empty, and `Vec<spatter.File>` holds up to 20. `form.field("photo")` writes the input. After an error, people choose the file again |
+| Size | 10 MB for each file, unless `max_mb` or `uploads.max_mb` says otherwise. Files go straight to disk. Routes without files accept as little as before |
+| Types | Told from the start of the file, not from its name or what the browser claims. Without `types`, any file is fine |
+| Temporary files | In a private folder, in the system's temporary one or in `uploads.temp`. Files nobody saved go when the request ends. Those a crash left go at the next start and every hour |
+| Final place | The app decides, as in ASP.NET. `photo.save(path)` never replaces a file, `photo.read()` gives the bytes, and `photo.random_name()` a name nobody can guess |
+| Sending them | `spatter.send_file(folder, name)` in a route of the app. It refuses names that lead out of the folder, and has everything downloaded that could run as part of the site |
+| APIs | The same, with a JSON `422`. The generated client can't send files |
+| Access | Strangers are refused before their files are read |
+| Many at once | At most half of the workers take files at a time. Others get `503` |
+| Tests | `spatter.Base` keeps files in memory, and `spatter.Host` puts the disk on top |
+
+Not included: resizing images, looking for viruses, storage services such as S3, and sending a file in pieces with JavaScript.
 
 ### Not in version 2
 
@@ -344,6 +372,7 @@ Not planned: a Blazor-style UI.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
 - **Docs can't describe fields.** Blood 0.0.24 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
+- **An upload costs a thread as well**, for as long as it takes to arrive, and its connection closes afterwards. Someone whose file is refused while they still send it may see a connection error in place of the answer.
 - **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
 - **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
 - **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
@@ -374,6 +403,8 @@ On Blood 0.0.24, on macOS only:
 - `spatter new`, with and without accounts, and `spatter dev` through a mistake, a fix and Ctrl-C
 - forms, sessions and sign-in on a running server, through restarts and with 24 visitors at once
 
+On Blood 0.0.24, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and uploads on a running server: 300 MB in both directions with less than 5 MB of memory, one that took 73 seconds, a crash and a stop in the middle, and saving to another disk. They were sent with `curl`, not with a browser. The tests for uploads haven't run on macOS.
+
 On Blood 0.0.24, on Linux only: background jobs with PostgreSQL 18, through crashes, restarts and with up to six copies of the app.
 
 On Blood 0.0.23 only:
@@ -387,4 +418,4 @@ On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of
 
 **Known gap:** `@spatter.auth` on a service that derives Blood's plain `http.Api` compiles and does nothing. Blood gives spatter no way to notice this, so the README warns about it.
 
-Not yet tried: Linux on x86-64, and the systemd, Caddy and nginx examples in the production guide.
+Not yet tried: the systemd, Caddy and nginx examples in the production guide.

@@ -1,0 +1,113 @@
+/// Compile-time half of `uploads.blood`.
+namespace spatter
+
+/// Compile-time deriver for the part of `@derive(spatter.FormFields)` that reads `@spatter.file`.
+pub fn spatter.derive_file_rules(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { file_rules_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// `ty` without `Option` or `Vec` around it.
+priv fn held_in(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty { argument_of(s, ty, "std.Option") ?? argument_of(s, ty, "std.Vec") ?? ty }
+
+/// Whether the struct `ty` has a field that holds files.
+priv fn has_file(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return false }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return false }
+    fields.any({ f => is_path(s, held_in(s, f.ty), "spatter.File") })
+}
+
+priv fn file_rules_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else { fail std.meta.Refused { field: "", reason: "`spatter.FormFields` goes on a struct" } }
+    let rule = std.meta.declared_use(s, "spatter.internal.file_rule")?
+    let b = std.meta.Builder { types: s.types.clone(), pats: [], exprs: [] }
+    let all: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.attrs.is_empty() { continue }
+        if !is_path(s, held_in(s, f.ty), "spatter.File") { fail std.meta.Refused { field: f.name.clone(), reason: "`@spatter.file` goes on a `spatter.File`" } }
+        let max_mb = std.meta.attr_int(f.attrs, "max_mb", 0)?
+        if f.attrs.any({ a => a.key == "max_mb" }) && (max_mb < 1 || max_mb > 1000000) { fail std.meta.Refused { field: f.name.clone(), reason: "`max_mb` must be from 1 to 1000000" } }
+        let types = std.meta.attr_str(f.attrs, "types", "")?
+        for t in list_of_types(types) {
+            if !KINDS.any({ k => matches_type(k.0, t) }) {
+                fail std.meta.Refused { field: f.name.clone(), reason: "spatter can't recognize files of type `$t`. It knows ${std.text.join([k.0.clone() for k in KINDS], ", ")}, and groups such as `image/*`" }
+            }
+        }
+        let name_e = std.meta.str_lit(mut b, f.name)
+        let max_e = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_mb.to_u64() })
+        let types_e = std.meta.str_lit(mut b, types)
+        all.push(call(mut b, rule, [], [name_e, max_e, types_e]))
+    }
+    let body = list(mut b, all)
+    std.meta.emit(b, [std.meta.ImplFn { name: "file_rules", overflow: .Default, body }])
+}
+
+/// The operations whose form holds files.
+priv fn ops_with_files(s: std.meta.Schema) -> Vec<str> fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else { return [] }
+    let out: Vec<str> = []
+    for op in ops {
+        let forms = bound_by(s, op, "http.form")?
+        let bodies = bound_by(s, op, "http.body")?
+        for p in op.sig.params {
+            if bodies.contains(p.name) && has_file(s, p.ty) { fail refuse_op(op.sig.name, "JSON holds no files: take `${p.name}` with `@http.form` instead of `@http.body`") }
+            if forms.contains(p.name) && has_file(s, argument_of(s, p.ty, "spatter.Form") ?? p.ty) { out.push(op.sig.name.clone()) }
+        }
+    }
+    out
+}
+
+/// Has the forms with files in `plan` read by spatter, and their routes registered as such. Comes
+/// before [[use_workers]] and [[read_forms]], which look after the others.
+priv fn take_files(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
+    let with_files = ops_with_files(s)?
+    if with_files.is_empty() { return plan.clone() }
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else { return plan.clone() }
+    let service = std.meta.def_info(s, s.target).path
+    let mount = std.meta.declared_use(s, "http.mount")?
+    let exempt = std.meta.declared_use(s, "spatter.from_other_sites")?
+    let leaf = std.meta.declared_use(s, "http.internal.register_leaf")?
+    let body_form = std.meta.declared_use(s, "http.internal.body_form")?
+    let client_form = std.meta.declared_use(s, "http.internal.client_body_form")?
+    let register = std.meta.declared_use(s, "spatter.internal.register_upload")?
+    let read = std.meta.declared_use(s, if pages { "spatter.internal.read_upload" } else { "spatter.internal.take_upload" })?
+    let client: Option<std.meta.Def> = if pages { .None } else { .Some(std.meta.declared_use(s, "spatter.internal.client_upload")?) }
+    // The routes are registered in the order in which the operations are written.
+    let routed = [op.sig.name.clone() for op in ops if !op.attrs.any({ a => a.by.id == mount.id })]
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let route: u64 = 0
+    let found: u64 = 0
+    for i in 0..exprs.len() {
+        let std.meta.ExprNode.Call { callee, type_args, args, .. } = exprs[i] else { continue }
+        if callee.id == leaf.id {
+            if route >= routed.len() { fail std.meta.Refused { field: "", reason: "spatter can't tell which routes take files" } }
+            if with_files.contains(routed[route]) {
+                b.exprs[i] = .Call { callee: register, type_args: [], has_member: false, member: "", args: args.clone() }
+            }
+            route += 1
+        }
+        if callee.id == client_form.id && has_file(s, type_args[0]) {
+            if client is .Some(stand_in) { b.exprs[i] = .Call { callee: stand_in, type_args: type_args.clone(), has_member: false, member: "", args: args.clone() } }
+        }
+        if callee.id != body_form.id { continue }
+        let held = argument_of(s, type_args[0], "spatter.Form") ?? type_args[0]
+        if !has_file(s, held) { continue }
+        found += 1
+        let all = args.clone()
+        if pages {
+            // The call of the operation comes after those that make its arguments.
+            let name = ""
+            for n in i..exprs.len() {
+                if exprs[n] is .Call { callee: c, has_member: true, member, .. } && c.id == s.target.id { name = member.clone(); break }
+            }
+            let checked = ops.any({ op => op.sig.name == name && !op.attrs.any({ a => a.by.id == exempt.id }) })
+            all.push(std.meta.read_arg(std.meta.str_lit(mut b, if checked { "$service.$name" } else { "" })))
+        }
+        b.exprs[i] = .Call { callee: read, type_args: [held], has_member: false, member: "", args: all }
+    }
+    if route != routed.len() || found != with_files.len() { fail std.meta.Refused { field: "", reason: "spatter can't tell which routes take files" } }
+    let more: Vec<std.meta.Ty> = []
+    for name in ["spatter.AppState", "spatter.Arrivals", "spatter.Files", "std.Log"] { more.push(named(mut b, std.meta.declared_use(s, name)?, [])) }
+    if pages { more.push(named(mut b, std.meta.declared_use(s, "spatter.Csrf")?, [])) }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: with_needs(s, items, b.types, more) }
+}

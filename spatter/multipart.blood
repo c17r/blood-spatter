@@ -1,0 +1,235 @@
+/// Reading `multipart/form-data`, the way browsers send forms with files in them.
+///
+/// Files go into the temporary folder as they arrive, so their size doesn't matter for memory.
+namespace spatter
+
+/// How much is read at a time.
+priv const READ_SIZE: u64 = 65536
+/// Longest description of one part.
+priv const MAX_PART_HEAD: u64 = 16384
+/// Most parts in one form.
+priv const MAX_PARTS: u64 = 1000
+/// Most files in one field that holds a list.
+priv const MAX_FILES: u64 = 20
+/// How long nothing may arrive before an upload is given up.
+priv const STALL_NS: u64 = 60000000000
+/// How long to wait before looking again when nothing has arrived. The system keeps what comes
+/// meanwhile, so this doesn't slow an upload down.
+priv const SHORTEST_PAUSE: u64 = 1000000
+priv const LONGEST_PAUSE: u64 = 20000000
+/// The slowest an upload may be on average, in bytes per second, after its first minute.
+priv const SLOWEST: u64 = 240
+/// How long a file that is refused already is still read.
+priv const UNWANTED_NS: u64 = 30000000000
+
+/// Why an upload stopped.
+pub enum Stopped { Gone, Slow, Malformed, TooLarge, Disk { what: str } }
+
+/// The bytes of a body: those that came with the request, then those on its connection.
+pub struct UploadReader {
+    priv bytes: std.bytes.Bytes,
+    /// The upload in [[Arrivals]], or `""` when all of the body is here.
+    priv token: str,
+    priv started: u64,
+    priv got: u64,
+}
+
+priv fn new_reader(token: str) -> UploadReader {
+    UploadReader { bytes: std.bytes.Bytes.with_capacity(READ_SIZE), token: token.clone(), started: std.perf.now_ns(), got: 0 }
+}
+
+/// Reads the next piece. `false` when there is no more.
+priv fn read_more(mut r: UploadReader) -> bool needs { Arrivals, std.sys.Clock, std.sys.Net } fails { Stopped } {
+    if r.token == "" { return false }
+    let .Some(first) = Arrivals.find(r.token) else { fail .Gone }
+    if first.left == 0 { return false }
+    let fd = std.os.from_raw(first.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if first.waits {
+        let word = std.bytes.Bytes.new()
+        word.push_bytes(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))
+        let _ = std.sys.Net.send_from(fd, word, 0) catch { _ => fail .Gone }
+        Arrivals.answered(r.token)
+    }
+    let since = std.perf.now_ns()
+    let pause = SHORTEST_PAUSE
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut r.bytes, std.num.min(first.left, READ_SIZE))?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => fail .Gone,
+        }
+        if got is .Some(n) {
+            if n == 0 { fail .Gone }
+            Arrivals.read(r.token, n)
+            r.got += n
+            let seconds = (std.perf.now_ns() - r.started) / 1000000000
+            if seconds > 60 && r.got / seconds < SLOWEST { fail .Slow }
+            return true
+        }
+        if std.perf.now_ns() - since > STALL_NS { fail .Slow }
+        // `http` gave up on the connection, for example because the app is stopping.
+        let .Some(now) = Arrivals.find(r.token) else { fail .Gone }
+        if now.dropped { fail .Gone }
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+        pause = std.num.min(pause * 2, LONGEST_PAUSE)
+    }
+}
+
+/// The boundary in a `Content-Type`, or `""`.
+priv fn boundary_of(kind: str) -> str {
+    if !std.text.lower(kind).starts_with("multipart/form-data") { return "" }
+    let at = std.text.lower(kind).find("boundary=") catch { _ => return "" }
+    let rest = kind[at + 9..kind.len()].clone()
+    let text = if rest.starts_with("\"") { rest.split("\"")[1].clone() } else { rest.split(";")[0].trim().clone() }
+    if text.len() > 200 { "" } else { text }
+}
+
+/// Where `what` starts in `bytes`, or `None`.
+priv fn find_in(bytes: [u8], what: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(bytes, at, bytes.len(), what[0])
+        if at + what.len() > bytes.len() { return .None }
+        if bytes[at..at + what.len()] == what { return .Some(at) }
+        at += 1
+    }
+}
+
+/// The value of `key` in a `Content-Disposition`, such as the `photo` in `form-data; name="photo"`.
+priv fn part_value(line: str, key: str) -> Option<str> {
+    let lower = std.text.lower(line)
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(lower, "$key=", from) catch { _ => return .None }
+        // `name=` is also the end of `filename=`.
+        let alone = at > 0 && (lower.byte(at - 1) == ' ' || lower.byte(at - 1) == ';')
+        from = at + key.len() + 1
+        if !alone { continue }
+        let rest = line[from..line.len()].clone()
+        // Browsers write a quote in a name as `%22`, and line breaks in the same way.
+        let text = if rest.starts_with("\"") { rest.split("\"")[1].clone() } else { rest.split(";")[0].trim().clone() }
+        return .Some(text.replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n"))
+    }
+}
+
+/// What the description of a part says: the field, and the name of the file if it is one.
+priv fn part_names(head: str) -> (str, Option<str>) {
+    for line in head.split("\r\n") {
+        if !std.text.lower(line).starts_with("content-disposition:") { continue }
+        return (part_value(line, "name") ?? "", part_value(line, "filename"))
+    }
+    ("", .None)
+}
+
+/// The last part of a path. Some old browsers send all of it.
+priv fn plain_name(name: str) -> str {
+    let slashes = name.replace("\\", "/").split("/")
+    slashes[slashes.len() - 1].replace("\0", "")
+}
+
+/// Moves on to the end of the current part, and gives each piece of it to `take`. Afterwards `r` starts
+/// right behind the next boundary.
+priv fn each_piece(mut r: UploadReader, mark: [u8], take: |[u8]| -> bool) needs { Files } fails { Stopped } {
+    let wanted = true
+    let unwanted_since: u64 = 0
+    loop {
+        let found = find_in(r.bytes.view_of(), mark)
+        // The end of what is here may be the start of a boundary.
+        let sure = match found { .Some(at) => at, .None => if r.bytes.len() >= mark.len() { r.bytes.len() - mark.len() + 1 } else { 0 } }
+        if sure > 0 && wanted { wanted = take(r.bytes.view_of()[0..sure]) }
+        // Reading on lets a form that isn't much too large come back with its errors.
+        if !wanted && unwanted_since == 0 { unwanted_since = std.perf.now_ns() }
+        if !wanted && std.perf.now_ns() - unwanted_since > UNWANTED_NS { fail .TooLarge }
+        r.bytes.consume(sure)
+        if found is .Some(_) { r.bytes.consume(mark.len()); return }
+        if !Files.more(mut r)? { fail .Malformed }
+    }
+}
+
+/// The text up to `mark`, and moves on behind it.
+priv fn text_until(mut r: UploadReader, mark: [u8], most: u64) -> str needs { Files } fails { Stopped } {
+    let out = std.bytes.Bytes.new()
+    let fits = true
+    each_piece(mut r, mark, { piece =>
+        fits = out.len() + piece.len() <= most
+        if fits { out.push_bytes(piece) }
+        fits
+    })?
+    if !fits { fail .TooLarge }
+    std.bytes.to_str(out.view_of()) catch { _ => fail .Malformed }
+}
+
+/// Reads the form in `r`. `limits` are the fields that hold files; what other fields say comes back as
+/// text, up to `most_text` in all. Files that a rule refuses are read, but not kept.
+priv fn read_parts(mut r: UploadReader, boundary: str, limits: Vec<FileLimit>, most_text: u64) -> Received
+    needs { AppState, Files } fails { Stopped }
+{
+    let out = Received { status: 0, fields: [], files: [], problems: [] }
+    let mark = std.bytes.of_str("\r\n--$boundary")
+    // The first boundary has no line break in front of it.
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(std.bytes.of_str("\r\n"))
+    first.push_bytes(r.bytes.view_of())
+    r.bytes = move first
+    each_piece(mut r, mark, { _ => true })?
+
+    let parts: u64 = 0
+    let text: u64 = 0
+    loop {
+        while r.bytes.len() < 2 { if !Files.more(mut r)? { fail .Malformed } }
+        if r.bytes.view_of()[0..2] == b"--" { return out }
+        parts += 1
+        if parts > MAX_PARTS { fail .TooLarge }
+        let gap = text_until(mut r, b"\r\n", 100)?
+        if gap.trim() != "" { fail .Malformed }
+        let head = text_until(mut r, b"\r\n\r\n", MAX_PART_HEAD)?
+        let (name, file) = part_names(head)
+
+        if file is .None {
+            if limits.any({ l => l.name == name }) { each_piece(mut r, mark, { _ => false })?; continue }
+            let value = text_until(mut r, mark, most_text - text)?
+            text += value.len() + name.len()
+            if text > most_text { fail .TooLarge }
+            out.fields.push((name, value))
+            continue
+        }
+        let .Some(limit) = limits.find({ l => l.name == name }) else { each_piece(mut r, mark, { _ => false })?; continue }
+        take_file(mut r, mark, limit, plain_name(file ?? ""), mut out)?
+    }
+}
+
+/// Reads one file, and adds it to `out`, or what is wrong with it.
+priv fn take_file(mut r: UploadReader, mark: [u8], limit: FileLimit, name: str, mut out: Received)
+    needs { AppState, Files } fails { Stopped }
+{
+    let id = AppState.unique()
+    let count = [i for i in 0..out.files.len() if out.files[i].0 == limit.name].len()
+    let problem = if count >= (if limit.many { MAX_FILES } else { 1u64 }) { "must be at most ${if limit.many { "$MAX_FILES files" } else { "one file" }}" } else { "" }
+    let size: u64 = 0
+    let first = std.bytes.Bytes.new()
+    let trouble = ""
+
+    // Without a name nothing was chosen, and there is nothing to write.
+    if name != "" && problem == "" {
+        trouble = Files.begin(id)
+        if trouble != "" { fail .Disk { what: trouble } }
+        let read = try each_piece(mut r, mark, { piece =>
+            if first.len() < SNIFFED { first.push_bytes(piece[0..std.num.min(piece.len(), SNIFFED - first.len())]) }
+            size += piece.len()
+            if size > limit.max_bytes { problem = "must be at most ${size_words(limit.max_bytes)}" } else { trouble = Files.add(id, piece) }
+            problem == "" && trouble == ""
+        })
+        if read is .Err(e) { fail e }
+        if trouble != "" { fail .Disk { what: trouble } }
+    } else { each_piece(mut r, mark, { _ => false })? }
+
+    if name == "" { return }
+    let kind = kind_of_bytes(first.view_of())
+    if problem == "" && !fits_types(kind, limit.types) { problem = types_words(limit.types) }
+    if problem != "" {
+        Files.drop(id)
+        if !out.problems.any({ p => p.0 == limit.name }) { out.problems.push((limit.name.clone(), problem)) }
+        return
+    }
+    out.files.push((limit.name.clone(), spatter.File { id, name: name.clone(), size, kind }))
+}

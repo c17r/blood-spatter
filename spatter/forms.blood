@@ -8,7 +8,12 @@ namespace spatter
 
 /// Lets a struct be used in a [[spatter.Form]]: `@derive(std.Json, spatter.FormFields)`.
 ///
-/// Its fields hold text, a number, `true` or `false`, an enum of plain names, or a list of those.
+/// Its fields hold text, a number, `true` or `false`, an enum of plain names, a [[spatter.File]], or a
+/// list of those.
+@deriver(expand_derives: [spatter.FormShape, spatter.internal.FileRules])
+pub trait FormFields {}
+
+/// What [[FormFields]] derives. A function for any form is for a `T: spatter.FormShape`.
 @deriver(
     spatter.derive_form_fields,
     attr_owner: spatter.validation,
@@ -19,6 +24,7 @@ namespace spatter
         spatter.FormField,
         spatter.FormKind,
         spatter.Invalid,
+        spatter.internal.FileRules,
         spatter.internal.Element,
         spatter.internal.Expected,
         spatter.internal.anything,
@@ -37,16 +43,18 @@ namespace spatter
         spatter.internal.refuse,
     ],
 )
-pub trait FormFields {
+pub trait FormShape {
     /// The fields in order. With `which`, only that one is complete, and it also says how long its
     /// text may be and what there is to choose from. Finding that out takes a moment.
     fn form_fields(which: str) -> Vec<FormField>
+    /// What `@spatter.file` says about the fields that have it.
+    fn file_rules() -> Vec<spatter.internal.FileRule>
     /// Everything invalid in `top`, the form as JSON.
     fn form_problems(top: Option<std.json.Cursor>) -> Vec<Invalid>
 }
 
 @derive(Copy, Eq, Show)
-pub enum FormKind { Text, Whole, Number, YesNo, Choice }
+pub enum FormKind { Text, Whole, Number, YesNo, Choice, File }
 
 /// What a form knows about one of its fields.
 @derive(Eq, Show)
@@ -88,16 +96,17 @@ pub struct spatter.Form<T> {
 }
 
 /// A form nobody has filled in yet. Fields with a default start with it.
-pub fn spatter.Form.empty<T: FormFields>() -> spatter.Form<T> {
-    spatter.Form<T> { value: .None, typed: [(f.name.clone(), f.initial.clone()) for f in FormFields.form_fields<T>("") if f.initial != ""], errors: [] }
+pub fn spatter.Form.empty<T: FormShape>() -> spatter.Form<T> {
+    spatter.Form<T> { value: .None, typed: [(f.name.clone(), f.initial.clone()) for f in FormShape.form_fields<T>("") if f.initial != ""], errors: [] }
 }
 
 /// A form that starts with the values of `from`, for editing.
-pub fn spatter.Form.of<T: std.Json + FormFields>(from: T) -> spatter.Form<T> {
+pub fn spatter.Form.of<T: std.Json + FormShape>(from: T) -> spatter.Form<T> {
     let json = std.json.encode(from)
     let top = std.json.Cursor.new(std.bytes.of_str(json))
     let typed: Vec<(str, str)> = []
-    for f in FormFields.form_fields<T>("") {
+    for f in FormShape.form_fields<T>("") {
+        if f.kind == .File { continue }
         let .Some(value) = spatter.internal.child(.Some(top), f.key) else { continue }
         if !f.many {
             if plain_text(value) is .Some(text) { typed.push((f.name.clone(), text)) }
@@ -170,15 +179,15 @@ pub struct FieldOptions {
 /// before sending.
 ///
 /// `form.field("due", label: "Due date", input: "date")`: see [[FieldOptions]] for what there is. There is no styling, only the classes `field` and `error`.
-pub fn spatter.Form.field<T: FormFields>(
+pub fn spatter.Form.field<T: FormShape>(
     form: spatter.Form<T>, name: str, how: FieldOptions = FieldOptions {},
 ) -> html.Html {
-    let fields = FormFields.form_fields<T>(name)
+    let fields = FormShape.form_fields<T>(name)
     let .Some(f) = fields.find({ o => o.name == name }) else {
         return mistake("this form has no field \"$name\". It has: ${std.text.join([o.name.clone() for o in fields], ", ")}")
     }
     if f.key == "" { return mistake("the field \"$name\" has another name in JSON, and a form can't tell which") }
-    if f.many && f.kind != .Choice { return mistake("the field \"$name\" holds a list, so write its inputs yourself") }
+    if f.many && f.kind != .Choice && f.kind != .File { return mistake("the field \"$name\" holds a list, so write its inputs yourself") }
 
     let id = "field-$name"
     let error = spatter.Form.error(form, name)
@@ -191,6 +200,13 @@ pub fn spatter.Form.field<T: FormFields>(
     if f.kind == .YesNo && !f.optional {
         let box = all.set("type", "checkbox").set("value", "true").flag("checked", spatter.Form.text(form, name) == "true")
         return html"<div class=\"field\"><input $box> <label for=\"$id\">$label</label>$below</div>"
+    }
+    if f.kind == .File {
+        // What was chosen can't be shown again: browsers let nobody else fill in a file.
+        let types = match FormShape.file_rules<T>().find({ r => r.name == name }) { .Some(r) => r.types.clone(), .None => "" }
+        all = all.set("type", "file").flag("multiple", f.many).flag("required", !f.optional && !f.many && !f.has_default)
+        if types != "" { all = all.set("accept", std.text.join(list_of_types(types), ",")) }
+        return html"<div class=\"field\"><label for=\"$id\">$label</label> <input $all>$below</div>"
     }
     if !f.optional && !f.many && !f.blank && !(f.has_default && f.kind != .Text) { all = all.flag("required") }
 
@@ -295,6 +311,8 @@ priv fn value_json(kind: FormKind, text: str) -> str {
         .Whole | .Number => number_json(text),
         .YesNo => match text { "true" | "false" => text.clone(), _ => std.json.encode(text) },
         .Text | .Choice => std.json.encode(text),
+        // JSON already.
+        .File => text.clone(),
     }
 }
 
@@ -319,11 +337,11 @@ priv fn as_sentence(message: str) -> str {
     if message.starts_with("is ") || message.starts_with("must ") { "This $message" } else { message.clone() }
 }
 
-/// What a browser sent, as text by field.
-priv fn sent_fields(fields: Vec<FormField>, body: str) -> Vec<(str, str)> {
-    let pairs = http.Form.parse(body)
+/// What a browser sent, as text by field. A field for files holds no text.
+priv fn sent_fields(fields: Vec<FormField>, pairs: Vec<(str, str)>) -> Vec<(str, str)> {
     let sent: Vec<(str, str)> = []
     for f in fields {
+        if f.kind == .File { continue }
         let there = false
         for (name, value) in pairs {
             if name != f.name { continue }
@@ -340,27 +358,92 @@ priv fn sent_fields(fields: Vec<FormField>, body: str) -> Vec<(str, str)> {
     sent
 }
 
-/// The form in `body`.
-priv fn read_fields<T: std.Json + FormFields>(body: str) -> spatter.Form<T> {
-    let fields = FormFields.form_fields<T>("")
-    let typed = sent_fields(fields, body)
-    let json = std.slice.to_vec(std.bytes.of_str(form_json(fields, typed)))
+/// Something wrong with a form: the field, its path in JSON, and a message.
+priv struct FormMistake { priv name: str, priv path: str, priv message: str }
+
+/// The value of the form that holds `typed` and `files`, or what is wrong with it. `problems` are
+/// those known already, by field name.
+priv fn judge<T: std.Json + FormShape>(
+    fields: Vec<FormField>, typed: Vec<(str, str)>, files: Vec<(str, spatter.File)>, problems: Vec<(str, str)>,
+) -> (Option<T>, Vec<FormMistake>) {
+    let sent = typed.clone()
+    for (name, file) in files { sent.push((name.clone(), std.json.encode(file))) }
+    let json = std.slice.to_vec(std.bytes.of_str(form_json(fields, sent)))
     let value: Option<T> = try { .Some(std.json.decode_bytes<T>(json)?) } catch { std.json.Bad { .. } => .None }
-    let errors: Vec<(str, str)> = []
+    if value is .Some(_) && problems.is_empty() { return (value, []) }
+    let wrong: Vec<FormMistake> = []
+    for (name, message) in problems {
+        let key = match fields.find({ f => f.name == name }) { .Some(f) => if f.key == "" { name.clone() } else { f.key.clone() }, .None => name.clone() }
+        wrong.push(FormMistake { name: name.clone(), path: key, message: message.clone() })
+    }
     if value is .None {
-        for i in FormFields.form_problems<T>(.Some(std.json.Cursor.new(json))) {
+        for i in FormShape.form_problems<T>(.Some(std.json.Cursor.new(json))) {
             let key = i.path.split("[")[0].split(".")[0]
             let name = match fields.find({ f => f.key == key || f.name == key }) { .Some(f) => f.name.clone(), .None => "" }
-            errors.push((name, as_sentence(i.message)))
+            // A file that was refused is not also missing.
+            if name != "" && problems.any({ p => p.0 == name }) { continue }
+            wrong.push(FormMistake { name, path: i.path.clone(), message: i.message.clone() })
         }
-        if errors.is_empty() { errors.push(("", "This is not valid")) }
+        if wrong.is_empty() { wrong.push(FormMistake { name: "", path: "", message: "This is not valid" }) }
     }
-    spatter.Form<T> { value, typed, errors }
+    (.None, wrong)
 }
+
+priv fn judged_form<T: std.Json + FormShape>(
+    fields: Vec<FormField>, typed: Vec<(str, str)>, files: Vec<(str, spatter.File)>, problems: Vec<(str, str)>,
+) -> spatter.Form<T> {
+    let (value, wrong) = judge<T>(fields, typed, files, problems)
+    spatter.Form<T> { value, typed: typed.clone(), errors: [(w.name.clone(), as_sentence(w.message)) for w in wrong] }
+}
+
+/// The form in `body`.
+priv fn read_fields<T: std.Json + FormShape>(body: str) -> spatter.Form<T> {
+    let fields = FormShape.form_fields<T>("")
+    judged_form<T>(fields, sent_fields(fields, http.Form.parse(body)), [], [])
+}
+
+priv fn is_urlencoded(req: http.Request) -> bool { std.text.lower(req.header("Content-Type") ?? "").starts_with("application/x-www-form-urlencoded") }
+
+/// The form with files in the body of `req`. With `endpoint` its token is checked, which strangers
+/// can't get to, because everything else that stands in front of the page comes earlier.
+pub fn spatter.internal.read_upload<T: std.Json + FormShape>(req: http.Request, endpoint: str) -> spatter.Form<T> needs { AppState, Arrivals, Csrf, Files, std.Log } fails { http.Answered } {
+    let fields = FormShape.form_fields<T>("")
+    let plain = is_urlencoded(req)
+    if !plain && boundary_of(req.header("Content-Type") ?? "") == "" { fail http.Answered { answer: http.problem(415, "This address takes a form") } }
+    let all = if plain { Received { status: 0, fields: [], files: [], problems: [] } } else { receive_form(req, file_limits<T>()) }
+    if all.status != 0 { fail http.Answered { answer: unreadable_form(all.status) } }
+    if plain {
+        let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => fail http.Answered { answer: http.problem(400, "The form is not valid UTF-8") } }
+        all.fields = http.Form.parse(body)
+        for f in fields {
+            if f.kind == .File && all.fields.any({ p => p.0 == f.name }) { all.problems.push((f.name.clone(), "spatter: write <form method=\"post\" enctype=\"multipart/form-data\">, or the browser sends no files")) }
+        }
+    }
+    if endpoint != "" {
+        let token = req.header(CSRF_HEADER) ?? http.Form.get_cloned(all.fields, CSRF_FIELD) ?? ""
+        if refused_by(Csrf.check_token(req, token, endpoint)) is .Some(no) { fail http.Answered { answer: no } }
+    }
+    judged_form<T>(fields, sent_fields(fields, all.fields), all.files, all.problems)
+}
+
+/// The form with files in the body of `req`, for an API: whatever is wrong with it is answered.
+pub fn spatter.internal.take_upload<T: std.Json + FormShape>(req: http.Request) -> T needs { AppState, Arrivals, Files, std.Log } fails { http.Answered } {
+    if boundary_of(req.header("Content-Type") ?? "") == "" { fail http.Answered { answer: http.problem(415, "This address takes multipart/form-data") } }
+    let all = receive_form(req, file_limits<T>())
+    if all.status != 0 { fail http.Answered { answer: unreadable_form(all.status) } }
+    let fields = FormShape.form_fields<T>("")
+    let (value, wrong) = judge<T>(fields, sent_fields(fields, all.fields), all.files, all.problems)
+    if value is .Some(good) { return good }
+    fail http.Answered { answer: refused_fields("", [Invalid { path: w.path.clone(), message: if w.path == "" { "is not valid" } else { w.message.clone() } } for w in wrong]) }
+}
+
+/// Stands in for the body of a form with files in a generated client, which can't send any. The
+/// server then says that it takes `multipart/form-data`.
+pub fn spatter.internal.client_upload<T>(move req: http.ClientRequest, _value: T) -> http.ClientRequest fails { http.ClientError } { req }
 
 /// The form in the body of `req`. What is wrong with its fields is up to the page, so only a body
 /// that isn't a form at all is refused here.
-pub fn spatter.internal.read_form<T: std.Json + FormFields>(req: http.Request) -> spatter.Form<T> fails { http.Answered } {
+pub fn spatter.internal.read_form<T: std.Json + FormShape>(req: http.Request) -> spatter.Form<T> fails { http.Answered } {
     let kind = std.text.lower(req.header("Content-Type") ?? "")
     if kind != "" && !kind.starts_with("application/x-www-form-urlencoded") {
         fail http.Answered { answer: http.problem(415, "This address takes a form") }

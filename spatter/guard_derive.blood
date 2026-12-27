@@ -141,6 +141,7 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
     let asks_limits = false
     let asks_site = false
     let guarded: Vec<u64> = []
+    let with_files = ops_with_files(s)?
 
     for g in guards {
         // The generated code is written route by route, so a route's expression is the first one
@@ -181,7 +182,8 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
             let r = std.meta.param(mut b, 0u32)
             let req = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: "req", base: r })
             let endpoint = std.meta.str_lit(mut b, "$service.${g.op}")
-            let check = call(mut b, std.meta.declared_use(s, "spatter.internal.other_site")?, [], [req, endpoint])
+            let has_files = std.meta.bool_lit(mut b, with_files.contains(g.op))
+            let check = call(mut b, std.meta.declared_use(s, "spatter.internal.other_site")?, [], [req, endpoint, has_files])
             go = unless_refused(mut b, option, check, go)
         }
         b.exprs[at] = b.exprs[go.id].clone()
@@ -191,22 +193,34 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
     if asks_user { more.push(named(mut b, std.meta.declared_use(s, "spatter.User")?, [])) }
     if asks_limits { more.push(named(mut b, std.meta.declared_use(s, "spatter.Limits")?, [])) }
     if asks_site { more.push(named(mut b, std.meta.declared_use(s, "spatter.Csrf")?, [])) }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: with_needs(s, items, b.types, more) }
+}
+
+/// `items` with `more` in the `needs` of the function that handles requests and of its layer, unless
+/// they are there already.
+priv fn with_needs(s: std.meta.Schema, items: Vec<std.meta.Item>, types: Vec<std.meta.TyNode>, more: Vec<std.meta.Ty>) -> Vec<std.meta.Item> {
     let handle = "${std.meta.def_info(s, s.target).name}.Http.handle"
     let out: Vec<std.meta.Item> = []
     for item in items {
         match item {
             .Fn { name, params, return_type, needs, overflow, body } if name == handle => {
-                let all = needs.clone()
-                for t in more { all.push(t) }
-                out.push(std.meta.Item.Fn { name: name.clone(), params: params.clone(), return_type, needs: all, overflow, body })
+                out.push(std.meta.Item.Fn { name: name.clone(), params: params.clone(), return_type, needs: joined(types, needs, more), overflow, body })
             },
             .Layer { name, params, needs, ops, target } => {
-                let all = needs.clone()
-                for t in more { all.push(t) }
-                out.push(std.meta.Item.Layer { name: name.clone(), params: params.clone(), needs: all, ops: ops.clone(), target })
+                out.push(std.meta.Item.Layer { name: name.clone(), params: params.clone(), needs: joined(types, needs, more), ops: ops.clone(), target })
             },
             _ => out.push(item.clone()),
         }
     }
-    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: out }
+    out
+}
+
+priv fn joined(types: Vec<std.meta.TyNode>, needs: Vec<std.meta.Ty>, more: Vec<std.meta.Ty>) -> Vec<std.meta.Ty> {
+    let all = needs.clone()
+    for t in more { if !all.any({ a => same_named(types, a, t) }) { all.push(t) } }
+    all
+}
+
+priv fn same_named(types: Vec<std.meta.TyNode>, a: std.meta.Ty, b: std.meta.Ty) -> bool {
+    types[a.id] is .Named { def: x, .. } && types[b.id] is .Named { def: y, .. } && x.id == y.id
 }

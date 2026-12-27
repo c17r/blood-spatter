@@ -178,7 +178,7 @@ pub fn spatter.derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         refuse_options(s)?
         refuse_forms(s)?
-        explain_bodies(s, use_workers(s, guard_routes(s, document(s, http_api(s)?, false)?, false)?)?)?
+        explain_bodies(s, use_workers(s, take_files(s, guard_routes(s, document(s, http_api(s)?, false)?, false)?, false)?)?)?
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }

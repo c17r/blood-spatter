@@ -17,6 +17,18 @@ pub fn spatter.internal.register_endpoint(
     id + 1
 }
 
+/// Registers one endpoint that takes files. When asked for by [[LIST_FILES]], it says so.
+pub fn spatter.internal.register_upload(
+    mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32,
+    route_kind: http.RouteKind, encoding: http.ParamEncoding, max_body: Option<u64>, body_plan: http.BodyPlan,
+) -> u32 fails { http.RouteConflict } {
+    if !b.current_prefix().starts_with(LIST_FILES) || id == http.NO_ROUTE {
+        return spatter.internal.register_endpoint(mut b, method, pattern, id, route_kind, encoding, max_body, body_plan)?
+    }
+    b.add(method, pattern, id, http.RoutePolicy { route_kind, max_body, encoding, body_plan: .Spool { max_bytes: 1 } })?
+    id + 1
+}
+
 /// Makes the API in `plan` register its endpoints with [[spatter.internal.register_endpoint]].
 priv fn use_workers(s: std.meta.Schema, plan: std.meta.DerivePlan) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }

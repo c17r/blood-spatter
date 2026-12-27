@@ -14,13 +14,14 @@ priv fn kind_of(s: std.meta.Schema, ty: std.meta.Ty, field: str) -> FormKind fai
         .Scalar { kind } => return match kind { .F16 | .F32 | .F64 => .Number, .Bool => .YesNo, _ => .Whole },
         .Named { def, .. } => {
             let info = std.meta.def_info(s, def)
+            if info.path == "spatter.File" { return .File }
             if choices_of(s, ty) != "" { return .Choice }
             // Such as a date, which is text in JSON.
             if info.path.starts_with("std.") && info.generic_path == "" && info.shape is .Struct { .. } { return .Text }
         },
         _ => {},
     }
-    fail std.meta.Refused { field: field.clone(), reason: "a form field holds text, a number, true or false, an enum of plain names, or a list of those" }
+    fail std.meta.Refused { field: field.clone(), reason: "a form field holds text, a number, true or false, an enum of plain names, a `spatter.File`, or a list of those" }
 }
 
 /// The smallest and largest number `rule` allows, for a browser to check. Empty when it can't be told.
@@ -86,7 +87,7 @@ priv fn form_fields_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
         let args: Vec<std.meta.Expr> = [
             std.meta.param(mut b, 0u32),
             std.meta.str_lit(mut b, f.name),
-            std.meta.enum_unit(mut b, kind_type, match kind { .Text => "Text", .Whole => "Whole", .Number => "Number", .YesNo => "YesNo", .Choice => "Choice" }),
+            std.meta.enum_unit(mut b, kind_type, match kind { .Text => "Text", .Whole => "Whole", .Number => "Number", .YesNo => "YesNo", .Choice => "Choice", .File => "File" }),
             std.meta.bool_lit(mut b, list_of is .Some(_)),
             std.meta.bool_lit(mut b, optional is .Some(_)),
             std.meta.bool_lit(mut b, !(f.default is .Required)),
@@ -104,9 +105,13 @@ priv fn form_fields_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
     let described = list(mut b, all)
     let top = std.meta.param(mut b, 0u32)
     let at = std.meta.str_lit(mut b, "")
+    let rules = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: std.meta.declared_use(s, "spatter.internal.FileRules")?, type_args: [target], has_member: true, member: "file_rules", args: [],
+    })
     let problems = walk(mut b, mut known, u, target, top, at, 0, [])?
     std.meta.emit(b, [
         std.meta.ImplFn { name: "form_fields", overflow: .Default, body: described },
+        std.meta.ImplFn { name: "file_rules", overflow: .Default, body: rules },
         std.meta.ImplFn { name: "form_problems", overflow: .Default, body: problems },
     ])
 }

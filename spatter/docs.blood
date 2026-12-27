@@ -60,6 +60,10 @@ pub fn spatter.internal.input(arg: str, name: str, schema: str, required: bool) 
     spatter.internal.InputDoc { arg: arg.clone(), name: name.clone(), schema: schema.clone(), required }
 }
 
+/// [[spatter.internal.input]] for a field of `T`. Blood only finds the rules of its fields in code
+/// that names `T`.
+pub fn spatter.internal.form_input<T>(arg: str, name: str, schema: str, required: bool) -> spatter.internal.InputDoc { spatter.internal.input(arg, name, schema, required) }
+
 pub fn spatter.internal.details(
     service: str, service_doc: str, doc: str, signed_in: bool, roles: Vec<str>, policy: bool, per_minute: u64, hidden: bool,
     inputs: Vec<spatter.internal.InputDoc>, kind: str, response: str, errors: Vec<u16>, types: Vec<spatter.internal.TypeDoc>,
@@ -238,7 +242,8 @@ priv fn operation(e: Described, d: Details, id: str, info: ApiInfo) -> str {
                     if k.required { needed.push(std.json.encode(k.name)) }
                 }
                 let required = if needed.is_empty() { "" } else { ",\"required\":[${std.text.join(needed, ",")}]" }
-                body = "\"application/x-www-form-urlencoded\":{\"schema\":{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}}$required}}"
+                let kind = if fields.any({ f => f.contains("\"format\":\"binary\"") }) { "multipart/form-data" } else { "application/x-www-form-urlencoded" }
+                body = "\"$kind\":{\"schema\":{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}}$required}}"
             },
             "raw" => if body == "" { body = "\"application/octet-stream\":{}" },
             place => {

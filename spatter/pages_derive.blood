@@ -8,7 +8,7 @@ pub fn spatter.derive_pages(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         refuse_options(s)?
         refuse_other_answers(s)?
-        let guarded = guard_routes(s, document(s, http_api(s)?, true)?, true)?
+        let guarded = take_files(s, guard_routes(s, document(s, http_api(s)?, true)?, true)?, true)?
         explain_bodies(s, use_workers(s, read_forms(s, answer_people(s, guarded)?)?)?)?
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },

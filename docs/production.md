@@ -10,7 +10,7 @@
 - Run the app under something that restarts it.
 - Set `APP__SECRET` if the app has accounts, uses `csrf.tokens`, or runs in several copies that show [messages](forms.md#messages), and use a different one than on your own machine.
 - Tell spatter which header your proxy puts the caller's address in, if you use rate limits.
-- Back up the database.
+- Back up the database, and the files people send.
 
 ## Build it
 
@@ -105,6 +105,10 @@ Only do this when every request comes through the proxy. Anyone who reaches the 
 The app handles several requests at a time: 4 for each processor, and at least 8. More than that wait their turn. Change the number with `SERVER__WORKERS`. More helps when handlers mostly wait for something else, such as another website. There is a ceiling, usually around 190. If you ask for more, the app says so when it starts and uses the ceiling.
 
 A request may have 32 headers, and 8 KiB for its address and headers together. Some proxies add many headers, and cookies count too. If callers get `431`, raise `server.max_headers` or `server.max_head`. Your proxy has limits of its own.
+
+Someone who sends a [file](forms.md#files) over a slow connection keeps a worker busy all that time. So at most half of the workers take files at once, and further ones get `503`. If people send large files often, raise `SERVER__WORKERS`. An upload ends when nothing arrives for a minute, or less than 240 bytes per second on average.
+
+Files wait in the system's temporary folder until your app saves them, so there has to be room. `UPLOADS__TEMP` names another folder. On the same disk as the final place, saving takes no time, because nothing is copied. Your proxy has a limit too: nginx refuses more than 1 MB unless you set `client_max_body_size`.
 
 Blood's server keeps at most 10,000 connections open, and closes any beyond that without an answer. Spatter has no setting for it. The operating system's limit on open files (`ulimit -n`) counts too, and is often lower: 1,024 on many Linux servers. With systemd, raise it with `LimitNOFILE=20000` under `[Service]`.
 
