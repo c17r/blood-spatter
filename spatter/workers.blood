@@ -52,13 +52,13 @@ priv fn close_handover(h: Handover) {
 }
 
 /// What one worker does until [[close_handover]]. With `files`, some routes take files.
-priv fn work(h: Handover, files: bool) needs { http.App, AppState, Arrivals, Files, std.sys.Clock, std.sys.Net } {
+priv fn work(h: Handover, files: bool) needs { http.App, AppState, Arrivals, Files, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     loop {
         let next = h.requests.recv() catch { std.sync.ChannelClosed { .. } => return }
         let Work { job, req } = move next
         let token = if files { req.header(UPLOAD_HEADER) ?? "" } else { "" }
         let mine = token != "" && Arrivals.claim(token)
-        let res = with_refresh(http.App.handle(mut req))
+        let res = answer_to(mut req)
         if mine { end_reading(token) }
         // Fails when the caller has gone, and then nobody wants the answer.
         let _ = job.complete(outcome_of(move res))
@@ -118,7 +118,7 @@ priv struct JobOptions { priv workers: u64 = 0, priv shutdown_ms: u64 = 0 }
 /// What thread `i` does: the first `workers` answer requests, one looks after the jobs, and the others
 /// run them.
 priv fn take_part(i: u64, workers: u64, files: bool, h: Handover, jobs: JobRoom) needs {
-    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Net, std.tasks.Tasks
+    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks
 } {
     if i < workers { work(h, files) } else if i == workers { look_after(jobs) } else { work_jobs(jobs) }
 }

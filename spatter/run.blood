@@ -44,6 +44,7 @@ pub fn run() needs {
     if settings.max_headers == 0 { fail refuse("server.max_headers must be at least 1") }
     if settings.upload_mb == 0 || settings.upload_mb > 1000000 { fail refuse("uploads.max_mb must be from 1 to 1000000") }
     if settings.cache_mb > 1000000 { fail refuse("cache.max_mb must be from 0 to 1000000") }
+    if settings.answer_mb == 0 { fail refuse("cache.max_answer_mb must be at least 1") }
     if settings.token_minutes > MAX_MINUTES { fail refuse("auth.token_minutes is more than ten years") }
     if settings.cookie_days > MAX_MINUTES / 1440 { fail refuse("auth.cookie_days is more than ten years") }
     if settings.session_minutes == 0 || settings.session_minutes > MAX_MINUTES { fail refuse("session.idle_minutes must be from 1 to $MAX_MINUTES") }
@@ -69,6 +70,7 @@ pub fn run() needs {
         docs_version: settings.docs_version.clone(),
         public_folder: settings.public_folder.clone(),
         cache_bytes: settings.cache_mb * MB,
+        answer_bytes: std.num.min(settings.answer_mb, settings.cache_mb) * MB,
         upload_bytes: settings.upload_mb * MB,
         upload_folder: upload_folder(temp, seed_text),
         form_bytes: settings.max_body,

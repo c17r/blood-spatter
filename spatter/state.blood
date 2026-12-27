@@ -23,6 +23,8 @@ pub struct AppOptions {
     pub secret: str = "",
     /// Most memory for answers kept by [[spatter.cache]]. `0` keeps none.
     pub cache_bytes: u64 = 104857600,
+    /// Largest answer that is kept, in bytes.
+    pub answer_bytes: u64 = 10485760,
     /// Random, and new every time the app starts.
     pub seed: str = "",
     pub token_seconds: u64 = 3600,

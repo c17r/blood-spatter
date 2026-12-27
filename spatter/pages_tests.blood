@@ -276,3 +276,68 @@ test "a file that changes or whose reader leaves is not sent to the end" {
         assert AppState.sending(left) is .None
     }
 }
+
+/// Addresses with parameters right below `/`, which also match those of files. The router wants one name for
+/// the first part of all of them.
+@derive(spatter.Pages)
+priv service Threads {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.get(path: "/{id}")
+    fn thread(id: u64) -> html.Html
+
+    @http.get(path: "/{id}/{month}")
+    @spatter.auth
+    fn month(id: u64, month: u64) -> html.Html
+
+    @http.get(path: "/kept")
+    fn kept() -> html.Html
+
+    @http.post(path: "/{id}/vote/{way}")
+    fn vote(id: u64, way: str) -> html.Html
+}
+
+priv layer Threads.Real: Threads needs { User } {
+    fn home() -> html.Html { html"home" }
+    fn thread(id: u64) -> html.Html { html"thread $id" }
+    fn month(id: u64, month: u64) -> html.Html { html"month $id $month" }
+    fn kept() -> html.Html { html"kept" }
+    fn vote(id: u64, way: str) -> html.Html { html"vote $id $way" }
+}
+
+/// Answers the way the connection loop and the workers do.
+priv layer Around: http.App needs { http.App, AppState, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { answer_to(mut req) }
+}
+
+test "refreshing works next to addresses with parameters" {
+    provide { std.sys.MemFs(), Around, Threads.Real, Threads.Http.App, spatter.PublicFiles, spatter.Auth.Test, spatter.Defaults } {
+        AppState.configure(AppOptions { refresh: "7" })
+        assert body_of(see("/spatter-dev/version", "")).starts_with("7 ")
+        assert body_of(see("/spatter-dev/refresh.js", "")) == REFRESH_SCRIPT
+        AppState.configure(AppOptions { refresh: "" })
+        assert see("/spatter-dev/version", "").status != 200
+    }
+}
+
+test "files and spatter's own addresses win over addresses with parameters" {
+    provide { std.sys.MemFs(), Threads.Real, Threads.Http.App, spatter.PublicFiles, spatter.Auth.Test, spatter.Defaults } {
+        fill()?
+        std.sys.Fs.make_dir_all("public/1/vote")?
+        for path in ["favicon.ico", "css/site.css", "7", "1/vote/up"] { std.sys.Fs.write("public/$path", std.bytes.of_str("file $path"))? }
+        AppState.configure(AppOptions { docs: true, refresh: "7" })
+
+        // Also for strangers, where the page asks them to sign in.
+        for path in ["favicon.ico", "css/site.css", "7", "1/vote/up"] { assert body_of(see("/$path", "")) == "file $path" }
+        assert see("/2026/12", "").status == 401
+        for path in [HEALTH_PATH, "/docs", "/openapi.json", "/docs/page.js", "/docs/page.css", LIVE_SCRIPT_PATH] { assert see(path, "").status == 200 }
+
+        // What isn't there belongs to the app, and so does an address it has exactly.
+        assert body_of(see("/8", "")) == "thread 8"
+        assert see("/nothing.ico", "").status == 404
+        assert body_of(see("/kept", "")) == "kept"
+        assert http.call(.Post, "/1/vote/up").status == 200
+    }
+}

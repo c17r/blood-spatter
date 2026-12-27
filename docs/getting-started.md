@@ -11,13 +11,13 @@ This guide takes you from nothing to a tested API with a database. To make a web
 2. Build the `spatter` command:
 
 ```sh
-git clone --depth 1 --branch v0.1.0 https://github.com/c17r/blood-spatter
+git clone --depth 1 --branch v0.1.1 https://github.com/c17r/blood-spatter
 cd blood-spatter
 blood pkg fetch
 blood build spatter_cli.main -o ~/.blood/bin/spatter
 ```
 
-That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.0`. You can delete the `blood-spatter` folder.
+That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.1`. You can delete the `blood-spatter` folder.
 
 ## Create an app
 

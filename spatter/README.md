@@ -35,7 +35,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.SecurityHeaders` | Adds `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` unless the app set them |
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457). Browsers get a [page](../docs/pages.md#errors) |
 | `spatter.RequestCookies` | Lets handlers set cookies and [send files](../docs/forms.md#files). [Sessions, messages and tokens in forms](../docs/forms.md) need it |
-| `spatter.Health` | Answers `GET /health`, unless the app has that route |
+| `spatter.Health` | Answers `GET /health`, unless the app has exactly that route. One such as `/{id}` doesn't count |
 | `spatter.LiveScript` | Serves the script for [live updates](../docs/live.md), and tells you in development when a page forgot it |
 | `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
@@ -265,6 +265,7 @@ Sources, where later ones win and every file is optional:
 | `uploads.max_mb` | `10` | Largest file in a form, in MB, unless its field has a limit of its own |
 | `uploads.temp` | the system's | Folder in which files are kept while their request is handled |
 | `cache.max_mb` | `100` | Memory for [kept answers](../docs/caching.md), in MB. `0` keeps none |
+| `cache.max_answer_mb` | `10` | Largest answer that is kept, in MB. One over `cache.max_mb` never is |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 

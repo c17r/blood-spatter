@@ -241,8 +241,7 @@ pub fn spatter.live_script() -> html.Html { html"<script src='${"$LIVE_SCRIPT_PA
 /// Part of [[spatter.Defaults]].
 pub layer LiveScript: http.App needs { http.App, AppState, std.Log } {
     fn handle(mut req: http.Request) -> http.Response {
-        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404 && path_of(req) == LIVE_SCRIPT_PATH
-        if asks {
+        if is_free(req) && path_of(req) == LIVE_SCRIPT_PATH {
             let keep = asked_version(req) == live_version()
             return page_part("text/javascript; charset=utf-8", LIVE_SCRIPT).with_header("Cache-Control", if keep { "public, max-age=31536000, immutable" } else { "no-cache" })
         }

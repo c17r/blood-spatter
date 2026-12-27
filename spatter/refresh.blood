@@ -54,9 +54,15 @@ priv fn files_in(folder: str) -> Vec<SeenFile> needs { std.sys.Fs } {
     out
 }
 
+/// The answer to `req`. Every request comes through here, on the connection loop or on a worker.
+priv fn answer_to(mut req: http.Request) -> http.Response needs { http.App, AppState, std.sys.Fs } {
+    if refresh_answer(req) is .Some(res) { return res }
+    with_refresh(http.App.handle(mut req))
+}
+
 /// What the script asks for, unless the app has such an address itself.
 priv fn refresh_answer(req: http.Request) -> Option<http.Response> needs { AppState, std.sys.Fs } {
-    if req.match_status != 404 { return .None }
+    if !is_free(req) { return .None }
     let path = path_of(req)
     if !path.starts_with("/spatter-dev/") { return .None }
     let options = AppState.options()

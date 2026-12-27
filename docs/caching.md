@@ -44,7 +44,7 @@ An answer for one person must not reach another. So spatter doesn't keep:
 - answers that set a cookie, read the session, show a one-time message or have a form token
 - answers that say `Cache-Control: private` or `no-store`
 - anything but a `200`, and files and live streams
-- answers over 1 MB
+- answers over 10 MB, unless you raise `cache.max_answer_mb`. In development, the log tells you about them
 
 Do you recognize visitors in a way of your own, such as a key in a header? Then add `Cache-Control: private` to answers that depend on it.
 

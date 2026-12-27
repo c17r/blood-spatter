@@ -386,7 +386,7 @@ priv fn page_part(kind: str, text: str) -> http.Response {
 }
 
 /// Answers `/openapi.json` and `/docs` while `docs.enabled` is on, as it is in development. A
-/// route of the app's own at the same path wins.
+/// route of the app's own at exactly the same path wins.
 pub layer Docs: http.App needs { http.App, AppState } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         AppState.note("docs")
@@ -394,8 +394,7 @@ pub layer Docs: http.App needs { http.App, AppState } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404
-        if !asks { return http.App.handle(mut req) }
+        if !is_free(req) { return http.App.handle(mut req) }
         let path = path_of(req)
         if path != OPENAPI_PATH && path != DOCS_PATH && !path.starts_with("$DOCS_PATH/") { return http.App.handle(mut req) }
         let options = AppState.options()

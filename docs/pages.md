@@ -157,7 +157,8 @@ List it last in `provide`, after `spatter.Defaults`.
 `spatter.PublicFiles` serves the images, styles, scripts and videos in the folder `public`: `public/site.css` is at `/site.css`.
 
 - **Everything in that folder can be read by anyone**, signed in or not. Files and folders whose name starts with a dot are left out, except `.well-known`.
-- A route of yours at the same address wins.
+- A page of yours at exactly the same address wins. One with a parameter doesn't: with a page at `/{id}`, `/favicon.ico` still gives the file. The same goes for spatter's own addresses, such as `/health` and `/docs`.
+- Blood wants parameters at the same place in an address to have the same name. `/{id}` and `/{id}/{month}` work together, `/{id}` and `/{year}/{month}` stop the app at startup.
 - Files can have any size. One larger than 1 MB is sent in pieces, so the app never holds it in memory as a whole. The browser then can't tell how much is left of a download. Asking for a part of a file works, so people can skip ahead in a video.
 - `public.folder` in the settings names another folder.
 

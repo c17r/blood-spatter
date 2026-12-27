@@ -116,8 +116,7 @@ priv fn in_pieces(head: http.FileHead, path: str, from: u64, len: u64, modified:
 
 pub layer ServeFiles: http.App needs { http.App, AppState, Assets, std.sys.Fs } {
     fn handle(mut req: http.Request) -> http.Response {
-        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404
-        if !asks { return http.App.handle(mut req) }
+        if !is_free(req) { return http.App.handle(mut req) }
         let path = path_of(req)
         let .Some(parts) = parts_of(path) else { return http.App.handle(mut req) }
         let folder = AppState.options().public_folder
@@ -191,8 +190,7 @@ priv fn next_piece(id: u64, conn: u64, mut out: std.bytes.Bytes) -> http.PullSte
 priv layer Streams: http.Exchange needs { http.App, http.SseHub, AppState, LiveConnections, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if refresh_answer(req) is .Some(res) { return .Reply(res) }
-        outcome_of(with_refresh(http.App.handle(mut req)))
+        outcome_of(answer_to(mut req))
     }
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { next_piece(flight.raw(), meta.conn_id.raw(), mut out) }
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { begin_stream(meta.conn_id, mut head) }

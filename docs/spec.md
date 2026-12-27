@@ -225,7 +225,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | Pages | Functions that return HTML, with values escaped automatically. A layout is a function that takes a page |
 | Template files | An optional extra: HTML files in `templates/`, written like `html".."` in Blood. `spatter templates` turns them into functions such as `Views.home(..)`, so mistakes stop the build |
 | Error pages | People get a page that says what is wrong, which the app can replace. APIs keep answering JSON |
-| Static files | From `public/`, of any size, cached by browsers. No bundling of CSS or JavaScript |
+| Static files | From `public/`, of any size, cached by browsers. A page at exactly the same address wins, and one with a parameter doesn't. No bundling of CSS or JavaScript |
 | Forms | The same rules as JSON. An invalid form comes back with what was typed, except passwords, and a message beside each field |
 | CSRF protection | On by default for pages, without anything to add to a form. Tokens on top are a setting. [Details](#forms-and-sessions) |
 | Sessions | For temporary data, in the database or in memory. Sign-in stays separate, in its own cookie |
@@ -393,7 +393,7 @@ spatter.Cache.clear("products")
 | Signed-in callers | Always get a fresh answer. `@spatter.cache` together with `@spatter.auth` doesn't compile |
 | The same request | The same host, path, and parameters that the function declares. Others, such as `?utm_source=..`, are ignored. With `@http.query_struct` the whole query counts. `vary: "Accept-Language"` adds a header |
 | Many at once | The function runs once, and the others wait for its answer |
-| Size | `cache.max_mb`, 100 unless set, for all answers together. Those not used for longest go first. An answer over 1 MB isn't kept. `0` turns caching off |
+| Size | `cache.max_mb`, 100 unless set, for all answers together. Those not used for longest go first. An answer over `cache.max_answer_mb`, 10 unless set, isn't kept, and the log says so in development. `0` turns caching off |
 | Browsers | Ask every time, and get a short `304` when nothing changed, so `clear` works at once |
 | Several copies of the app | Each has a cache of its own, and `clear` only reaches one. A restart empties it |
 

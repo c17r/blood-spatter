@@ -12,6 +12,12 @@ namespace spatter
 /// one on top of it.
 pub bundle spatter.Defaults = { Docs, Health, LiveScript, ProblemErrors, SecurityHeaders, RequestCookies, RequestLog, spatter.Base }
 
+/// Whether something of spatter's own, or a public file, may answer `req`. It may unless the app has
+/// a page with exactly this address. `/{id}` also matches `/health`, but the app didn't mean that.
+priv fn is_free(req: http.Request) -> bool {
+    (req.method() is .Get || req.method() is .Head) && (req.match_status != 200 || req.param_count > 0)
+}
+
 priv fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "?" }
 
 /// Logs one line per request with its status and duration, and tags everything logged meanwhile
@@ -98,11 +104,10 @@ pub layer ProblemErrors: http.App needs { http.App, AppState, ErrorPage } {
 pub const HEALTH_PATH: str = "/health"
 
 /// Answers `GET /health` with `200` while the app is able to take requests, for load balancers and
-/// process supervisors. A route of the app's own at the same path wins.
+/// process supervisors. A route of the app's own at exactly this path wins.
 pub layer Health: http.App needs { http.App } {
     fn handle(mut req: http.Request) -> http.Response {
-        let asks = (req.method() is .Get || req.method() is .Head) && path_of(req) == HEALTH_PATH
-        if asks && req.match_status == 404 { return http.Response.ok("healthy") }
+        if is_free(req) && path_of(req) == HEALTH_PATH { return http.Response.ok("healthy") }
         http.App.handle(mut req)
     }
     ..

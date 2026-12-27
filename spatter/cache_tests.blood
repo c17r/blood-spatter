@@ -51,7 +51,8 @@ priv layer Stall.Real: Stall needs { Numbers, User, Session, Message, std.tasks.
             "private" => res.with_header("Cache-Control", "private"),
             "cookie" => res.with_added_header("Set-Cookie", "a=b"),
             "vary" => res.with_header("Vary", "Accept"),
-            "large" => http.Response.ok("${Numbers.next()}${"x".repeat(1048576)}"),
+            "large" => http.Response.ok("${Numbers.next()}${"x".repeat(10485760)}"),
+            "huge" => http.Response.ok("${Numbers.next()}${"x".repeat(3000000)}"),
             "session" => { let _ = Session.get<str>("name") ?? .None; res },
             "message" => http.Response.ok("${Message.take() ?? "nothing"} ${Numbers.next()}"),
             "tell" => { spatter.Message.set("hello"); res },
@@ -265,5 +266,22 @@ test "answers of an API are kept, and all fields of a query count" {
         assert body_of(look("/find?q=b")) == "b 0 3"
         spatter.Cache.clear("find")
         assert body_of(look("/find?q=a")) == "a 0 4"
+    }
+}
+
+test "the largest answer is a setting" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        AppState.configure(AppOptions { answer_bytes: 1048576 })
+        assert !both("/odd/huge") && look("/odd/huge").header("ETag") is .None
+    }
+    provide { std.tasks.PoolTasks, StallLayers } {
+        assert both("/odd/huge")
+        let tag = look("/odd/huge").header("ETag") ?? ""
+        assert look("/odd/huge", "If-None-Match: $tag\r\n").status == 304
+    }
+    provide { std.tasks.PoolTasks, StallLayers } {
+        // One that takes almost everything there is.
+        AppState.configure(AppOptions { answer_bytes: 3100000, cache_bytes: 3100000 })
+        assert both("/odd/huge") && both("/products")
     }
 }

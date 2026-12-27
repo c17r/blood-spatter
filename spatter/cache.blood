@@ -12,7 +12,7 @@ namespace spatter
 /// The same is the same host, path, and parameters the function declares, and the same values of the
 /// headers named in `vary: "Accept-Language"`. Signed-in callers always get a fresh answer. An
 /// answer isn't kept unless its status is `200`, nor when it sets a cookie, uses the session, shows a
-/// message or a form token, says `Cache-Control: private` or `no-store`, or is larger than 1 MB.
+/// message or a form token, says `Cache-Control: private` or `no-store`, or is larger than `cache.max_answer_mb`.
 ///
 /// When many ask at once, the function runs once and the others wait for its answer.
 pub trait cache {}
@@ -39,7 +39,6 @@ pub struct CacheAsk {
     pub has: str,
 }
 
-priv const CACHE_ENTRY: u64 = 1048576
 /// What an answer takes besides its text.
 priv const CACHE_EXTRA: u64 = 512
 /// How long it is remembered that an answer couldn't be kept. Meanwhile, nobody waits for one.
@@ -101,8 +100,10 @@ priv fn make_room(mut s: CacheState, max: u64, now: u64) {
     for key in over { drop_answer(mut s, key) }
     let all = [(k.used, key.clone()) for (key, k) in s.kept.entries()]
     all.sort_by({ a, b => a.0.cmp(b.0) })
-    for (_, key) in all {
-        if s.size <= max - max / 10 { return }
+    for i in 0..all.len() {
+        let key = all[i].1.clone()
+        // The newest stays when it fits by itself.
+        if s.size <= max - max / 10 || (i + 1 == all.len() && s.size <= max) { return }
         drop_answer(mut s, key)
     }
 }
@@ -119,19 +120,19 @@ priv fn put_answer(mut s: CacheState, m: Making, answer: Option<http.Response>, 
     make_room(mut s, max, now)
 }
 
-/// The size of the body of `res`, or more than fits for one that isn't there yet.
+/// The size of the body of `res`, or the largest number for one that isn't there yet.
 priv fn body_size(res: http.Response) -> u64 {
     match res.body {
         .Empty => 0,
         .Text(text) => text.len(),
         .Bytes(bytes) => bytes.len(),
-        _ => CACHE_ENTRY + 1,
+        _ => std.u64.MAX,
     }
 }
 
 /// Whether anyone may get `res`, going by what it says itself.
 priv fn is_for_all(res: http.Response, vary: Vec<str>) -> bool {
-    if res.status != 200 || body_size(res) > CACHE_ENTRY { return false }
+    if res.status != 200 || body_size(res) == std.u64.MAX { return false }
     for line in res.headers.split("\r\n") {
         let colon = line.find(":") catch { _ => continue }
         let name = std.text.lower(line[0..colon])
@@ -177,7 +178,7 @@ priv fn plain_tag(text: str) -> str {
     if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
 }
 
-pub layer Cache.InMemory: Cache needs { AppState } {
+pub layer Cache.InMemory: Cache needs { AppState, std.Log } {
     let state: std.sync.Mutex<CacheState> = std.sync.Mutex.new<CacheState>(CacheState {
         kept: std.Map.new<str, Kept>(), size: 0, cleared: std.Map.new<str, u64>(), making: std.Map.new<u64, Making>(), first: std.Map.new<str, (u64, u64)>(),
     })
@@ -209,6 +210,12 @@ pub layer Cache.InMemory: Cache needs { AppState } {
         let .Some(m) = state.with({ mut s => s.making.remove(job) }) else { return res }
         let options = AppState.options()
         let fine = is_for_all(res, m.ask.vary) && AppState.kept(PERSONAL) != .Some(PERSONAL_YES) && !AppState.sets_cookies()
+        if fine && body_size(res) > options.answer_bytes {
+            fine = false
+            // Without this, nobody would know why the function runs every time.
+            let setting = if options.answer_bytes < options.cache_bytes { "cache.max_answer_mb" } else { "cache.max_mb" }
+            if options.development { std.Log.log(.Warn, "spatter", "an answer is too large to be kept by @spatter.cache: raise $setting", [.Uint("bytes", body_size(res))]) }
+        }
         let out = if fine { with_tag(move res, m.ask.vary, options.refresh) } else { res }
         state.with({ mut s => put_answer(mut s, m, if fine { .Some(out.clone()) } else { .None }, options.cache_bytes, job, std.perf.now_ns()) })
         if fine { unless_known(out, m.ask.has) } else { out }
