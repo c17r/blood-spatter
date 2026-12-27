@@ -2,7 +2,7 @@
 
 This guide says what you know from Laravel is called here, and where spatter differs. Coming from Laravel Rust? There is [a guide for that](coming-from-laravel-rust.md) too.
 
-Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), with nothing like mail or cache.
+Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), with nothing like mail or a cache for your own data.
 
 | Laravel | Spatter |
 |---|---|
@@ -36,6 +36,8 @@ Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), w
 | `->with('status', 'Saved!')` | `spatter.Message.set("Saved!")` |
 | `redirect()->intended('/')` | `spatter.redirect_back("/")` |
 | `public/`, `Vite::asset(..)` | `public/`, `spatter.asset(..)`, without bundling |
+| Broadcasting, Echo, `wire:poll` | `spatter.Live` and `data-live`: see [Live updates](live.md) |
+| Caching a whole response | `@spatter.cache(seconds: 60)`: see [Response caching](caching.md) |
 | `errors/404.blade.php` | a layer for `spatter.ErrorPage` |
 | A job class and `SendWelcome::dispatch($name)` | a function of a service with `@derive(spatter.Jobs)`, and `Emails.Queue.welcome(name)` |
 | `->delay(now()->addMinutes(10))` | `Emails.Queue.after(minutes: 10)` |

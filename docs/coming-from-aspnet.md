@@ -34,6 +34,8 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | `wwwroot`, `asp-append-version` | `public`, `spatter.asset(..)` |
 | `UseExceptionHandler("/Error")` | a layer for `spatter.ErrorPage` |
 | `BackgroundService`, Hangfire | a service with `@derive(spatter.Jobs)`: see [Background jobs](jobs.md) |
+| SignalR, `TypedResults.ServerSentEvents` | `spatter.Live`: see [Live updates](live.md) |
+| Output caching, `[OutputCache]` | `@spatter.cache(seconds: 60)`: see [Response caching](caching.md) |
 | `ILogger` | `std.Log` |
 | Swagger or OpenAPI | `/docs` and `/openapi.json` |
 | Entity Framework migrations | `sql.Migration` |
@@ -122,4 +124,4 @@ There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for 
 
 ### Pages are functions
 
-[Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. [Forms](forms.md) have the same rules as JSON bodies. SignalR-style connections are planned.
+[Pages](pages.md) and layouts are functions that return HTML. The HTML can be in [files of its own](pages.md#keep-the-html-in-files), which become functions too. [Forms](forms.md) have the same rules as JSON bodies. [Live updates](live.md) go from server to browser only. There is nothing like SignalR's calls in both directions yet.

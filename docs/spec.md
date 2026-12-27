@@ -233,9 +233,9 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | One-time messages | "Saved!" after a redirect, in a small signed cookie. They don't need sessions |
 | Ending sign-ins | An option: the app keeps a list of sign-ins, so one can be ended early, or all of someone's |
 | Uploads | Files are fields of a form, with a size limit and allowed types for each. The app decides where they go. [Details](#uploads) |
-| Live updates | From server to browser (server-sent events). WebSockets come later |
+| Live updates | From server to browser (server-sent events), with a small optional script that refreshes parts of a page. WebSockets come later. [Details](#live-updates) |
 | Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash. [Details](#background-jobs) |
-| Response caching | Per endpoint, in memory, never for signed-in callers |
+| Response caching | Per endpoint, in memory, never for signed-in callers. [Details](#response-caching) |
 | Several requests at a time | One slow handler no longer holds up everyone |
 | Site starter | `spatter new my-site --site`: pages, forms and accounts |
 
@@ -245,7 +245,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 7. Pages as code, layouts, static files, template files (**done**)
 8. Forms, CSRF protection, sessions (**done**)
 9. Background jobs (**done** early, because they don't need the new release), uploads (**done**)
-10. Live updates, response caching
+10. Live updates, response caching (**done**)
 11. Site starter and guides
 
 ### Background jobs
@@ -349,6 +349,54 @@ pub struct NewProfile {
 
 Not included: resizing images, looking for viruses, storage services such as S3, and sending a file in pieces with JavaScript.
 
+### Live updates
+
+```blood
+@http.get(path: "/orders/{id}/live")
+@spatter.auth
+fn follow(id: u64) -> http.Response
+
+fn follow(id: u64) -> http.Response { spatter.Live.on("order-$id") }
+
+// in a handler or a background job, after the change
+spatter.Live.send("order-$id", "shipped")
+```
+
+| Topic | What happens |
+|---|---|
+| Access | A stream is an ordinary route, so `@spatter.auth` and the app's own checks decide who may listen. They run when the browser connects. A stream ends after 30 minutes, and the browser connects again and is checked again |
+| In a page | `<div id="status" data-live="/orders/7/live">` is refreshed when a message arrives. The script fetches the page again, as the same visitor, and swaps the element with that `id`. Without JavaScript, the page shows the state from when it was loaded |
+| The script | The app puts `${spatter.live_script()}` in its layout. Spatter never adds it by itself. In development, the log warns about a page that has `data-live` and no script |
+| Own scripts and programs | The stream itself, with `new EventSource(..)` |
+| Missed messages | Aren't kept. The script notices when it may have missed one, and refreshes |
+| Hidden tabs | The script disconnects while a tab is hidden. Browsers allow only six connections to a site at a time without HTTP/2 |
+| Several copies of the app | A message only reaches browsers connected to the copy that sent it |
+| Cost | A connection, but no worker. All connections together are limited to 10,000 |
+
+Not included: WebSockets, and messages between copies of the app.
+
+### Response caching
+
+```blood
+@http.get(path: "/products")
+@spatter.cache(seconds: 60, tag: "products")
+fn products(page: Option<u64>) -> html.Html
+
+// after a change
+spatter.Cache.clear("products")
+```
+
+| Topic | What happens |
+|---|---|
+| What is kept | Only answers of functions that ask for it, with `@http.get` and status `200` |
+| Never kept | Answers that set a cookie, use the session, show a one-time message or a form token, or say `Cache-Control: private` or `no-store`. Files and live streams aren't either |
+| Signed-in callers | Always get a fresh answer. `@spatter.cache` together with `@spatter.auth` doesn't compile |
+| The same request | The same host, path, and parameters that the function declares. Others, such as `?utm_source=..`, are ignored. With `@http.query_struct` the whole query counts. `vary: "Accept-Language"` adds a header |
+| Many at once | The function runs once, and the others wait for its answer |
+| Size | `cache.max_mb`, 100 unless set, for all answers together. Those not used for longest go first. An answer over 1 MB isn't kept. `0` turns caching off |
+| Browsers | Ask every time, and get a short `304` when nothing changed, so `clear` works at once |
+| Several copies of the app | Each has a cache of its own, and `clear` only reaches one. A restart empties it |
+
 ### Not in version 2
 
 Sign-in with Google, Microsoft and GitHub, sending e-mail, translations and an admin panel.
@@ -374,6 +422,7 @@ Not planned: a Blazor-style UI.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **An upload costs a thread as well**, for as long as it takes to arrive, and its connection closes afterwards. Someone whose file is refused while they still send it may see a connection error in place of the answer.
 - **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
+- **Live messages and kept answers belong to one copy of the app.** With several copies, a message doesn't reach browsers connected to another one, and clearing the cache doesn't either.
 - **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
 - **Blood doesn't pass on the client's address.** Rate limits get it from a header the proxy sets. Without one, all anonymous callers share a limit.
 
@@ -395,6 +444,11 @@ Not planned: a Blazor-style UI.
 ## What has been checked
 
 On Blood 0.0.25, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and the starter with accounts on a running server. Blood's standard library and packages are the same as in 0.0.24. Only the compiler changed.
+
+On Blood 0.0.25, on Linux (Ubuntu, x86-64) only:
+
+- live updates on a running server, with `curl` and with the script in Chrome 159: messages, 21 at once, a hidden tab, going back, a restart, and a proxy that answers `502` meanwhile. The end after 30 minutes was only tested with the clock moved forward
+- response caching on a running server: six requests at once, `304` and clearing
 
 On Blood 0.0.24, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 

@@ -139,5 +139,6 @@ Users are optional. An app created without `--auth` knows nothing about them.
 - [Pages](pages.md): HTML for people, with images and styles
 - [Forms and sessions](forms.md): forms with errors, messages and sign-in pages
 - [Background jobs](jobs.md): work after the response, or on a schedule
+- [Live updates](live.md) and [response caching](caching.md)
 - [Running in production](production.md)
 - [Reference](../spatter/README.md): sign-in, permissions, rate limits, CORS, API docs and every setting

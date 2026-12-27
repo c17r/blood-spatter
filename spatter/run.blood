@@ -26,7 +26,7 @@ priv fn http_config(s: Settings) -> http.Config {
 ///
 /// Bad settings and a port already in use are explained on stderr before it fails.
 pub fn run() needs {
-    http.App, AppState, Arrivals, ConsoleControl, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+    http.App, http.SseHub, AppState, Arrivals, ConsoleControl, Files, LiveConnections, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict } {
     let all = try { snapshot()? } catch { e => fail refuse("$e") }
@@ -43,6 +43,7 @@ pub fn run() needs {
     if settings.max_head == 0 { fail refuse("server.max_head must be at least 1") }
     if settings.max_headers == 0 { fail refuse("server.max_headers must be at least 1") }
     if settings.upload_mb == 0 || settings.upload_mb > 1000000 { fail refuse("uploads.max_mb must be from 1 to 1000000") }
+    if settings.cache_mb > 1000000 { fail refuse("cache.max_mb must be from 0 to 1000000") }
     if settings.token_minutes > MAX_MINUTES { fail refuse("auth.token_minutes is more than ten years") }
     if settings.cookie_days > MAX_MINUTES / 1440 { fail refuse("auth.cookie_days is more than ten years") }
     if settings.session_minutes == 0 || settings.session_minutes > MAX_MINUTES { fail refuse("session.idle_minutes must be from 1 to $MAX_MINUTES") }
@@ -67,9 +68,11 @@ pub fn run() needs {
         docs_title: settings.docs_title.clone(),
         docs_version: settings.docs_version.clone(),
         public_folder: settings.public_folder.clone(),
+        cache_bytes: settings.cache_mb * MB,
         upload_bytes: settings.upload_mb * MB,
         upload_folder: upload_folder(temp, seed_text),
         form_bytes: settings.max_body,
+        development: is_development(),
         refresh: if std.sys.Env.var(REFRESH_VAR) == .Some("1") { "${std.perf.now_ns()}" } else { "" },
     }
     // Lets the layers say what they need, and finds conflicting routes before the port is open.
@@ -121,6 +124,7 @@ pub fn run() needs {
         port: settings.port,
         config: http_config(settings),
         drain_ms: settings.shutdown_ms,
+        tick_ms: .Some(LIVE_LOOK_MS),
     }
     let room = serving.max_conns
     let (server, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr, port: settings.port }, move serving)

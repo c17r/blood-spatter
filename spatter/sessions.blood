@@ -68,7 +68,7 @@ priv fn entries() -> Vec<spatter.Session.Entry> needs { AppState, spatter.Sessio
     }
     let id = session_id()
     let found: Vec<spatter.Session.Entry> = if id == "" { [] } else { spatter.Session.Store.load(hash_of(id), AppState.options().session_seconds)? }
-    AppState.keep(PERSONAL, "1")
+    AppState.keep(PERSONAL, PERSONAL_YES)
     AppState.keep(SESSION_NOTE, std.json.encode(found))
     found
 }
@@ -181,7 +181,6 @@ pub layer Message.InCookie: Message needs { AppState } {
         AppState.set_cookie(cookie_line(MESSAGE_COOKIE, http.Cookie.sign(std.bytes.of_str(signing_key()), "message $kept"), .Some(600)))
     }
     fn take() -> Option<str> {
-        AppState.keep(PERSONAL, "1")
         let sent = AppState.cookie(MESSAGE_COOKIE)
         let text = AppState.kept(MESSAGE_COOKIE) ?? {
             let payload = http.Cookie.verify(std.bytes.of_str(signing_key()), sent ?? "") ?? ""
@@ -189,6 +188,8 @@ pub layer Message.InCookie: Message needs { AppState } {
         }
         if text != "" || sent is .Some(_) { AppState.set_cookie(cookie_line(MESSAGE_COOKIE, "", .Some(0))) }
         AppState.keep(MESSAGE_COOKIE, "")
+        if text != "" || sent is .Some(_) { AppState.keep(PERSONAL, PERSONAL_YES) }
+        else if AppState.kept(PERSONAL) is .None { AppState.keep(PERSONAL, PERSONAL_NO_MESSAGE) }
         if text == "" { .None } else { .Some(text) }
     }
 }

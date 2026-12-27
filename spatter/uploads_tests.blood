@@ -183,7 +183,7 @@ test "what a file is" {
 /// Everything about an answer of a server that visitors send files to, and what is left in its
 /// temporary folder.
 priv fn on_a_server(workers: u64, options: AppOptions) -> Vec<str> needs {
-    http.App, AppState, Arrivals, Files, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    http.App, http.SseHub, AppState, Arrivals, Files, LiveConnections, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
 } fails { std.sys.IoError } {
     AppState.configure(options)

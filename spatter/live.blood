@@ -1,0 +1,329 @@
+/// Live updates: telling browsers that something changed, with server-sent events.
+///
+/// Covers [[spatter.Live]], [[spatter.live_script]].
+namespace spatter
+
+/// Tells everyone who follows a topic that something happened.
+///
+///     @http.get(path: "/orders/{id}/live")
+///     @spatter.auth
+///     fn follow(id: u64) -> http.Response
+///
+///     fn follow(id: u64) -> http.Response { spatter.Live.on("order-$id") }
+///
+/// Messages aren't kept, so a browser that isn't connected misses them. With several copies of the
+/// app, only browsers connected to this one get them. Part of [[spatter.Base]].
+pub shareable service Live {
+    /// The answer that lets whoever asked follow `topic`. It doesn't keep a worker busy. It ends after
+    /// 30 minutes, and browsers then ask again.
+    fn on(topic: str) -> http.Response
+    /// Sends `text` to everyone who follows `topic`. Do this after the change, so that whoever looks
+    /// then sees it. A text over 64 KB arrives empty.
+    fn send(topic: str, text: str) -> ()
+}
+
+/// What the connection loop does with streams, besides `http.SseHub`.
+pub shareable service LiveConnections {
+    /// `conn` now follows the topic known as `key`. Tells how many milliseconds ago that topic last
+    /// had a message, at most.
+    fn opened(conn: http.ConnId, key: str) -> u64
+    /// Ends the streams that have been open for too long at `now`.
+    fn end_overdue(now: u64) -> ()
+    /// How many streams are open.
+    fn count() -> u64
+}
+
+/// Says which topic an answer follows, on its way to [[Streams]].
+priv const LIVE_MARK: str = "X-Spatter-Live"
+/// The event that tells a page how long ago a topic last had a message.
+priv const LIVE_AGE: str = "spatter"
+priv const LIVE_NS: u64 = 1800000000000
+/// Most bytes in one message.
+priv const LIVE_TEXT: u64 = 65536
+/// Most bytes that wait for a slow browser. One that is further behind is disconnected.
+priv const LIVE_QUEUE: u64 = 262144
+/// How often a quiet stream says that it is still there. Proxies end one after about a minute.
+priv const LIVE_BEAT_MS: u64 = 20000
+/// How often to look for streams that have been open for too long.
+priv const LIVE_LOOK_MS: u64 = 5000
+/// Topics whose last message is remembered, and for how long.
+priv const LIVE_TOPICS: u64 = 10000
+priv const LIVE_REMEMBER_NS: u64 = 600000000000
+
+/// Most messages that wait for one connection until the connection loop comes by.
+priv const LIVE_WAITING: u64 = 1024
+
+priv struct OpenStream { priv conn: http.ConnId, priv topic: str, priv since: u64, priv waiting: u64 }
+
+/// `before` is a time from which on every message is still remembered.
+priv struct LiveState {
+    priv owner: u64, priv wake: http.OffloadWake,
+    priv open: std.Map<u64, OpenStream>, priv topics: std.Map<str, Vec<u64>>, priv pending: Vec<http.SseDelivery>,
+    priv last: std.Map<str, u64>, priv before: u64,
+}
+
+priv fn no_streams() -> std.sync.Mutex<LiveState> {
+    std.sync.Mutex.new<LiveState>(LiveState {
+        owner: 0, wake: http.OffloadWake.none(), open: std.Map.new<u64, OpenStream>(), topics: std.Map.new<str, Vec<u64>>(), pending: [],
+        last: std.Map.new<str, u64>(), before: std.perf.now_ns(),
+    })
+}
+
+priv fn drop_streams(move state: std.sync.Mutex<LiveState>) {
+    let LiveState { wake, .. } = std.sync.Mutex.into_inner<LiveState>(move state)
+    wake.release()
+}
+
+priv fn remember_message(mut s: LiveState, key: str, now: u64) {
+    if s.last.len() >= LIVE_TOPICS && !s.last.contains(key) {
+        let old = [k.clone() for (k, at) in s.last.entries() if at + LIVE_REMEMBER_NS <= now]
+        for k in old { let _ = s.last.remove(k) }
+        s.before = std.num.max(s.before, if now > LIVE_REMEMBER_NS { now - LIVE_REMEMBER_NS } else { 0 })
+        // Then nobody can tell anymore, and pages look for themselves.
+        if s.last.len() >= LIVE_TOPICS { s.last.clear(); s.before = now }
+    }
+    let _ = s.last.insert(key.clone(), now)
+}
+
+priv fn leave_topic(mut s: LiveState, raw: u64) {
+    let .Some(o) = s.open.remove(raw) else { return }
+    let .Some(all) = s.topics.remove(o.topic) else { return }
+    all.retain({ r => r != raw })
+    if !all.is_empty() { let _ = s.topics.insert(o.topic, all) }
+}
+
+priv fn follow_topic(mut s: LiveState, conn: http.ConnId, key: str, now: u64) {
+    leave_topic(mut s, conn.raw())
+    let all = s.topics.remove(key) ?? []
+    all.push(conn.raw())
+    let _ = s.topics.insert(key.clone(), all)
+    let _ = s.open.insert(conn.raw(), OpenStream { conn, topic: key.clone(), since: now, waiting: 0 })
+}
+
+/// Queues `frame` for the connection known as `raw`. One that has too much waiting is ended instead, so
+/// that it connects again and learns that it missed something.
+priv fn queue_frame(mut s: LiveState, raw: u64, frame: http.SseFrame) -> bool {
+    let .Some(o) = s.open.get_cloned(raw) else { return false }
+    let full = o.waiting >= LIVE_WAITING
+    s.pending.push(http.SseDelivery { conn: o.conn, frame: if full { ending_frame() } else { frame.clone() } })
+    if full { leave_topic(mut s, raw); return false }
+    o.waiting += 1
+    let _ = s.open.insert(raw, o)
+    true
+}
+
+/// `http` has no way to end a stream from outside, except with more than may wait for it.
+priv fn ending_frame() -> http.SseFrame { http.SseFrame.data("x".repeat(LIVE_QUEUE + 1)) }
+
+priv fn end_old(mut s: LiveState, now: u64) -> u64 {
+    let old = [raw for (raw, o) in s.open.entries() if o.since + LIVE_NS <= now]
+    for raw in old {
+        let .Some(o) = s.open.get_cloned(raw) else { continue }
+        s.pending.push(http.SseDelivery { conn: o.conn, frame: ending_frame() })
+        leave_topic(mut s, raw)
+    }
+    old.len()
+}
+
+priv fn take_frames(mut s: LiveState) -> Vec<http.SseDelivery> {
+    let out = std.mem.replace(mut s.pending, [])
+    for d in out {
+        if s.open.get_cloned(d.conn.raw()) is .Some(o) && o.waiting > 0 { o.waiting = 0; let _ = s.open.insert(d.conn.raw(), o) }
+    }
+    out
+}
+
+/// Follows topics by a hash, so that nobody can pick names that slow the hub down.
+priv fn topic_key(topic: str) -> str needs { AppState } { hash_of("live ${AppState.options().seed} $topic") }
+
+/// Sends `frame` to everyone who follows the topic known as `key`, and tells how many there are.
+priv fn tell_all(state: std.sync.Mutex<LiveState>, key: str, frame: http.SseFrame) -> u64 {
+    let (sent, wake) = state.with({ mut s =>
+        remember_message(mut s, key, std.perf.now_ns())
+        let sent: u64 = 0
+        for raw in s.topics.get_cloned(key) ?? [] { if queue_frame(mut s, raw, frame) { sent += 1 } }
+        (sent, if s.pending.is_empty() { http.OffloadWake.none() } else { s.wake.share() })
+    })
+    wake.signal()
+    wake.release()
+    sent
+}
+
+/// Has a hub of its own, because the ones of `http` need random numbers or a key from the start.
+pub layer Live.InMemory: Live, LiveConnections, http.SseHub needs { AppState, std.Log } {
+    let state: std.sync.Mutex<LiveState> = no_streams()
+    defer drop_streams(move state)
+
+    fn on(topic: str) -> http.Response {
+        let res = http.Response { status: 200, content_type: "text/event-stream", headers: "", body: .Empty }
+        res.with_header("Cache-Control", "no-store").with_header(LIVE_MARK, topic_key(topic))
+    }
+    fn send(topic: str, text: str) -> () {
+        let long = text.len() > LIVE_TEXT
+        if long { std.Log.log(.Warn, "spatter", "a live message has ${text.len()} bytes, which is more than $LIVE_TEXT, so it is sent empty", [.Str("topic", topic)]) }
+        let _ = tell_all(state, topic_key(topic), http.SseFrame.data(if long { "" } else { text.clone() }))
+    }
+    fn opened(conn: http.ConnId, key: str) -> u64 {
+        let now = std.perf.now_ns()
+        // In one step, so that a message is either sent to this connection or counted as recent.
+        let last = state.with({ mut s =>
+            follow_topic(mut s, conn, key, now)
+            std.num.max(s.before, s.last.get_cloned(key) ?? 0)
+        })
+        if now > last { (now - last) / 1000000 } else { 0 }
+    }
+    fn end_overdue(now: u64) -> () {
+        let wake = state.with({ mut s => if end_old(mut s, now) > 0 { s.wake.share() } else { http.OffloadWake.none() } })
+        wake.signal()
+        wake.release()
+    }
+
+    fn count() -> u64 { state.with({ s => s.open.len() }) }
+
+    fn subscribe(conn: http.ConnId, topic: str) -> bool { state.with({ mut s => follow_topic(mut s, conn, topic, std.perf.now_ns()) }); true }
+    fn unsubscribe(conn: http.ConnId, _topic: str) { state.with({ mut s => leave_topic(mut s, conn.raw()) }) }
+    fn unsubscribe_all(conn: http.ConnId) { state.with({ mut s => leave_topic(mut s, conn.raw()) }) }
+    fn publish(topic: str, frame: http.SseFrame) -> u64 { tell_all(state, topic, frame) }
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool {
+        let (ok, wake) = state.with({ mut s => (queue_frame(mut s, conn.raw(), frame), s.wake.share()) })
+        wake.signal()
+        wake.release()
+        ok
+    }
+    fn drain_pending() -> Vec<http.SseDelivery> { state.with({ mut s => take_frames(mut s) }) }
+    fn subscriber_count(topic: str) -> u64 { state.with({ s => match s.topics.get_cloned(topic) { .Some(all) => all.len(), .None => 0 } }) }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let next = move wake
+        let ok = state.with({ mut s =>
+            let free = id != 0 && (s.owner == 0 || s.owner == id)
+            if free {
+                s.owner = id
+                if !(next is .None) { std.mem.swap<http.OffloadWake>(mut s.wake, mut next) }
+            }
+            free
+        })
+        next.release()
+        ok
+    }
+    fn release_reactor(id: u64) {
+        let last = http.OffloadWake.none()
+        state.with({ mut s => if id != 0 && s.owner == id { s.owner = 0; std.mem.swap<http.OffloadWake>(mut s.wake, mut last) } })
+        last.release()
+    }
+}
+
+/// Connects a stream that begins to its topic.
+priv fn begin_stream(conn: http.ConnId, mut head: http.ResponseHead) needs { LiveConnections, http.SseHub } {
+    let .Some(key) = head.headers.get(LIVE_MARK) else { return }
+    head.headers.remove(LIVE_MARK)
+    let age = LiveConnections.opened(conn, key)
+    let _ = http.SseHub.push_to(conn, http.SseFrame { event: LIVE_AGE, data: "$age" })
+}
+
+/// Ends streams that have been open for too long, so that whoever follows is checked again.
+priv layer EndStreams: http.Ticker needs { LiveConnections } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { LiveConnections.end_overdue(std.perf.now_ns()); .Continue }
+}
+
+priv const LIVE_SCRIPT_PATH: str = "/spatter/live.js"
+
+priv fn live_version() -> str { hash_of(LIVE_SCRIPT)[0..12].clone() }
+
+/// The script that keeps elements with `data-live` up to date. Put it in the `<head>` of your layout.
+///
+///     <div id="status" data-live="/orders/7/live">On its way</div>
+///
+/// When a message arrives at that address, the script fetches the page again and puts in the element
+/// with the same `id`. Without it, or without JavaScript, the page stays as it was loaded.
+pub fn spatter.live_script() -> html.Html { html"<script src='${"$LIVE_SCRIPT_PATH?v=${live_version()}"}' defer></script>" }
+
+/// Serves the script of [[spatter.live_script]]. In development, it also tells about pages that forgot it.
+/// Part of [[spatter.Defaults]].
+pub layer LiveScript: http.App needs { http.App, AppState, std.Log } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let asks = (req.method() is .Get || req.method() is .Head) && req.match_status == 404 && path_of(req) == LIVE_SCRIPT_PATH
+        if asks {
+            let keep = asked_version(req) == live_version()
+            return page_part("text/javascript; charset=utf-8", LIVE_SCRIPT).with_header("Cache-Control", if keep { "public, max-age=31536000, immutable" } else { "no-cache" })
+        }
+        let res = http.App.handle(mut req)
+        if AppState.options().development && is_html(res) && res.body is .Text(page) && page.contains(" data-live=") && !page.contains(LIVE_SCRIPT_PATH) {
+            std.Log.log(.Warn, "spatter", "${path_of(req)} has an element with data-live, but nothing refreshes it: put spatter.live_script() in the head of the page", [])
+        }
+        res
+    }
+    ..
+}
+
+priv const LIVE_SCRIPT: str = r#"(() => {
+  const streams = new Map();
+  const wanted = new Set();
+  let seen = performance.getEntriesByType('navigation')[0]?.requestStart ?? 0;
+  let timer, busy = false;
+
+  const address = (el) => new URL(el.dataset.live, location.href).href;
+
+  // Several messages in a row lead to one request.
+  const refresh = (url) => {
+    wanted.add(url);
+    if (!busy) { clearTimeout(timer); timer = setTimeout(update, 50); }
+  };
+
+  const update = async () => {
+    const urls = new Set(wanted);
+    wanted.clear();
+    busy = true;
+    const began = performance.now();
+    try {
+      const res = await fetch(location.href, { headers: { Accept: 'text/html' }, cache: 'no-store' });
+      if (res.ok) {
+        const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+        for (const old of document.querySelectorAll('[data-live]')) {
+          if (!urls.has(address(old)) || !old.isConnected) continue;
+          if (!old.id) { console.warn('data-live needs an id', old); continue; }
+          const now = page.getElementById(old.id);
+          if (now && !now.isEqualNode(old)) old.replaceWith(document.importNode(now, true));
+        }
+        for (const s of streams.values()) if (urls.has(s.url)) s.seen = began;
+      }
+    } catch { /* offline: the stream connects again, and says what was missed */ }
+    busy = false;
+    connect();
+    if (wanted.size) refresh([...wanted][0]);
+  };
+
+  const open = (s) => {
+    s.source = new EventSource(s.url);
+    s.source.onmessage = () => refresh(s.url);
+    // How long ago the last message was. One since the page was made was missed.
+    s.source.addEventListener('spatter', (e) => {
+      s.wait = 5000;
+      if (Number(e.data) <= performance.now() - s.seen) refresh(s.url);
+    });
+    s.source.onerror = () => {
+      // Browsers try again by themselves, but not after an answer such as 502.
+      if (s.source.readyState !== EventSource.CLOSED) return;
+      s.timer = setTimeout(() => open(s), s.wait);
+      s.wait = Math.min(s.wait * 2, 300000);
+    };
+  };
+
+  const close = (s) => { clearTimeout(s.timer); s.source?.close(); s.source = null; };
+
+  // Browsers allow few connections to a site, so only a tab that someone looks at has any.
+  const connect = () => {
+    const urls = new Set(document.hidden ? [] : [...document.querySelectorAll('[data-live]')].map(address));
+    for (const [url, s] of streams) if (!urls.has(url)) { close(s); if (!document.hidden) streams.delete(url); }
+    for (const url of urls) {
+      const s = streams.get(url) ?? { url, seen, wait: 5000 };
+      streams.set(url, s);
+      if (!s.source) open(s);
+    }
+  };
+
+  document.addEventListener('visibilitychange', connect);
+  addEventListener('pagehide', () => { for (const s of streams.values()) close(s); });
+  addEventListener('pageshow', (e) => { if (e.persisted) connect(); });
+  connect();
+})();
+"#

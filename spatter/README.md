@@ -36,6 +36,7 @@ The whole app, with tests, is in [`examples/todo`](../examples/todo/main.blood).
 | `spatter.ProblemErrors` | Gives errors without a body, such as an unknown path, a JSON body (RFC 9457). Browsers get a [page](../docs/pages.md#errors) |
 | `spatter.RequestCookies` | Lets handlers set cookies and [send files](../docs/forms.md#files). [Sessions, messages and tokens in forms](../docs/forms.md) need it |
 | `spatter.Health` | Answers `GET /health`, unless the app has that route |
+| `spatter.LiveScript` | Serves the script for [live updates](../docs/live.md), and tells you in development when a page forgot it |
 | `spatter.Docs` | Answers `/docs` and `/openapi.json` in development. See [API docs](#api-docs) |
 
 To leave one out, list the ones you want instead of `spatter.Defaults`, followed by `spatter.Base`:
@@ -263,6 +264,7 @@ Sources, where later ones win and every file is optional:
 | `public.folder` | `public` | Folder that `spatter.PublicFiles` serves |
 | `uploads.max_mb` | `10` | Largest file in a form, in MB, unless its field has a limit of its own |
 | `uploads.temp` | the system's | Folder in which files are kept while their request is handled |
+| `cache.max_mb` | `100` | Memory for [kept answers](../docs/caching.md), in MB. `0` keeps none |
 | `log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log.format` | `auto` | `auto`, `text` or `json` |
 
@@ -304,6 +306,12 @@ See the [guide](../docs/production.md). In short: put a proxy in front for HTTPS
 `@derive(spatter.Pages)` turns the functions of a service into HTML pages, `spatter.PublicFiles` serves images, styles and scripts, and `spatter.asset(..)` gives their addresses. The HTML can be in template files. See the [guide](../docs/pages.md).
 
 `spatter.Form<..>` takes forms and shows them again with their errors, `spatter.Session` remembers things about a visitor, and `spatter.Message` leaves a message for the next page. Other sites can't send forms to your pages. See the [guide](../docs/forms.md).
+
+### Live updates and caching
+
+`spatter.Live` tells browsers that something changed, and a small script refreshes that part of the page. See the [guide](../docs/live.md).
+
+`@spatter.cache(seconds: 60)` keeps an answer for everyone who asks for the same, and `spatter.Cache.clear(..)` forgets it. See the [guide](../docs/caching.md).
 
 ### Background jobs
 

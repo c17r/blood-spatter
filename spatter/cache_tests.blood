@@ -1,0 +1,269 @@
+/// Kept answers, in memory and over real connections.
+namespace spatter
+
+/// Tells answers apart.
+priv shareable service Numbers {
+    fn next() -> u64
+    fn last() -> u64
+}
+
+priv layer Numbers.Counted: Numbers {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn next() -> u64 { count.fetch_add(1, .AcqRel) + 1 }
+    fn last() -> u64 { count.load(.Acquire) }
+}
+
+@derive(spatter.Pages)
+priv service Stall {
+    @http.get(path: "/products")
+    @spatter.cache(seconds: 60, tag: "products")
+    fn products(page: Option<u64>) -> html.Html
+
+    @http.get(path: "/products/{id}")
+    @spatter.cache(seconds: 60, tag: "products", vary: "Accept-Language")
+    fn product(id: u64) -> html.Html
+
+    @http.get(path: "/quick")
+    @spatter.cache(seconds: 1)
+    @http.headers(currency: "X-Currency")
+    fn quick(currency: Option<str>) -> html.Html
+
+    /// Answers with what `how` says.
+    @http.get(path: "/odd/{how}")
+    @spatter.cache(seconds: 60)
+    fn odd(how: str) -> http.Response
+
+    /// Takes `ms` to answer.
+    @http.get(path: "/slow/{ms}")
+    @spatter.cache(seconds: 60, tag: "slow")
+    fn slow(ms: u64) -> html.Html
+}
+
+/// Every answer has a number of its own.
+priv layer Stall.Real: Stall needs { Numbers, User, Session, Message, std.tasks.Tasks } {
+    fn products(page: Option<u64>) -> html.Html { html"page ${page ?? 1} for ${User.name()}, number ${Numbers.next()}" }
+    fn product(id: u64) -> html.Html { html"product $id, number ${Numbers.next()}" }
+    fn quick(currency: Option<str>) -> html.Html { html"${currency ?? "none"}, number ${Numbers.next()}" }
+    fn odd(how: str) -> http.Response {
+        let res = http.Response.ok("$how ${Numbers.next()}")
+        match how {
+            "missing" => http.Response.status(404),
+            "private" => res.with_header("Cache-Control", "private"),
+            "cookie" => res.with_added_header("Set-Cookie", "a=b"),
+            "vary" => res.with_header("Vary", "Accept"),
+            "large" => http.Response.ok("${Numbers.next()}${"x".repeat(1048576)}"),
+            "session" => { let _ = Session.get<str>("name") ?? .None; res },
+            "message" => http.Response.ok("${Message.take() ?? "nothing"} ${Numbers.next()}"),
+            "tell" => { spatter.Message.set("hello"); res },
+            "own" => res.with_header("ETag", "\"mine\"").with_header("Cache-Control", "public, max-age=5"),
+            _ => res,
+        }
+    }
+    fn slow(ms: u64) -> html.Html {
+        let number = Numbers.next()
+        std.tasks.sleep(std.time.millis(ms.to_i64())) ?? ()
+        html"number $number"
+    }
+}
+
+priv fn look(path: str, headers: str = "") -> http.Response needs { http.App } { http.call(.Get, path, headers) }
+
+priv fn both(path: str, headers: str = "") -> bool needs { http.App } { body_of(look(path, headers)) == body_of(look(path, headers)) }
+
+bundle StallLayers = { Stall.Real, Stall.Http.App, Numbers.Counted, spatter.Session.Memory, spatter.Auth.Test, spatter.Defaults }
+
+test "an answer is kept for everyone who asks for the same" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let first = look("/products")
+        assert body_of(first) == "page 1 for , number 1"
+        assert body_of(look("/products")) == body_of(first)
+        assert body_of(look("/products?utm_source=mail")) == body_of(first)
+        assert body_of(look("/products?page=2")) == "page 2 for , number 2"
+        assert body_of(look("/products?page=%32&x=1")) == "page 2 for , number 2"
+        assert body_of(look("/products", "Host: other\r\n")) == "page 1 for , number 3"
+        // `HEAD` and `GET` are the same question.
+        assert http.call(.Head, "/products").header("ETag") == first.header("ETag")
+        assert http.call(.Get, "/products?page=x").status == 400
+    }
+}
+
+test "headers count when they are named or declared" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let german = look("/products/1", "Accept-Language: de\r\n")
+        assert german.header("Vary") == .Some("accept-language")
+        assert body_of(look("/products/1", "Accept-Language: de\r\nAccept: x\r\n")) == body_of(german)
+        assert body_of(look("/products/1", "Accept-Language: en\r\n")) != body_of(german)
+        assert body_of(look("/products/1")) != body_of(look("/products/1", "Accept-Language: \r\n"))
+        assert body_of(look("/quick", "X-Currency: EUR\r\n")).starts_with("EUR")
+        assert body_of(look("/quick", "X-Currency: USD\r\n")).starts_with("USD")
+        assert look("/quick").header("Vary") == .Some("x-currency")
+    }
+}
+
+test "clearing a tag forgets its answers and no others" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let page = body_of(look("/products"))
+        let product = body_of(look("/products/1"))
+        let quick = body_of(look("/quick"))
+        spatter.Cache.clear("other")
+        assert body_of(look("/products")) == page
+        spatter.Cache.clear("products")
+        assert body_of(look("/products")) != page && body_of(look("/products/1")) != product && body_of(look("/quick")) == quick
+        assert both("/products")
+    }
+}
+
+test "answers are forgotten after their time" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let first = body_of(look("/quick"))
+        assert body_of(look("/quick")) == first
+        std.tasks.sleep(std.time.millis(1050)) ?? ()
+        assert body_of(look("/quick")) != first
+    }
+}
+
+test "signed-in callers always get a fresh answer, and nobody else gets it" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        spatter.Auth.sign_in("ada", [])
+        let own = look("/products")
+        assert body_of(own) == "page 1 for ada, number 1" && own.header("ETag") is .None
+        spatter.Auth.sign_out()
+        assert body_of(look("/products")) == "page 1 for , number 2"
+        spatter.Auth.sign_in("ada", [])
+        assert body_of(look("/products")) == "page 1 for ada, number 3"
+        spatter.Auth.sign_out()
+        assert body_of(look("/products")) == "page 1 for , number 2"
+    }
+}
+
+test "answers for one person or with something special aren't kept" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        assert both("/odd/plain") && both("/odd/own")
+        for how in ["private", "cookie", "vary", "large", "session", "tell"] { assert !both("/odd/$how") }
+        assert look("/odd/missing").header("ETag") is .None
+        assert look("/odd/own").header("Cache-Control") == .Some("public, max-age=5")
+    }
+}
+
+test "a page that may show a message is kept without one" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let without = body_of(look("/odd/message"))
+        assert without.starts_with("nothing") && body_of(look("/odd/message")) == without
+        let cookie = "Cookie: ${(look("/odd/tell").header("Set-Cookie") ?? "").split(";")[0]}\r\n"
+        assert body_of(look("/odd/message", cookie)).starts_with("hello")
+        assert body_of(look("/odd/message")) == without
+    }
+}
+
+test "a browser that has the answer gets a short one" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let first = look("/products")
+        let tag = first.header("ETag") ?? ""
+        assert tag.starts_with("W/\"") && first.header("Cache-Control") == .Some("private, no-cache")
+        for has in [tag.clone(), "\"x\", $tag", tag[2..tag.len()].clone(), "*"] {
+            let res = look("/products", "If-None-Match: $has\r\n")
+            assert res.status == 304 && res.body is .Empty && res.header("ETag") == .Some(tag.clone())
+        }
+        assert look("/products", "If-None-Match: \"x\"\r\n").status == 200
+        spatter.Cache.clear("products")
+        assert look("/products", "If-None-Match: $tag\r\n").status == 200
+        assert look("/odd/own", "If-None-Match: \"mine\"\r\n").status == 304
+    }
+}
+
+test "the oldest answers go first when there is no room" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        AppState.configure(AppOptions { cache_bytes: 8000 })
+        let first = body_of(look("/products?page=1"))
+        let second = body_of(look("/products?page=2"))
+        for i in 3..20 {
+            let _ = look("/products?page=$i")
+            assert body_of(look("/products?page=1")) == first
+        }
+        assert body_of(look("/products?page=2")) != second
+        AppState.configure(AppOptions { cache_bytes: 0 })
+        assert !both("/products") && look("/products").header("ETag") is .None
+    }
+}
+
+test "many who ask at once share one answer" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        // `http.App` stays with its task, so the ones who wait ask the cache itself.
+        let ask = CacheAsk { key: "a", tag: "slow", seconds: 60, vary: [], has: "" }
+        let made = scope {
+            let all = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..4 { all.push_linear(fork { slow_answer(ask, 100) }) }
+            let out: Vec<str> = []
+            for t in move all { out.push(std.tasks.Task.join_ok(move t)) }
+            out
+        }
+        assert made.all({ m => m == made[0] }) && Numbers.last() == 1
+    }
+}
+
+priv fn slow_answer(ask: CacheAsk, ms: i64) -> str needs { spatter.Cache, Numbers, std.tasks.Tasks } {
+    if spatter.Cache.find(ask) is .Some(res) { return body_of(res) }
+    let res = http.Response.ok("number ${Numbers.next()}")
+    std.tasks.sleep(std.time.millis(ms)) ?? ()
+    body_of(spatter.Cache.keep(move res))
+}
+
+test "nobody waits for an answer that was begun before its tag was cleared" {
+    provide { std.tasks.PoolTasks, StallLayers } {
+        let ask = CacheAsk { key: "a", tag: "slow", seconds: 60, vary: [], has: "" }
+        let (old, new) = scope {
+            let first = fork { slow_answer(ask, 300) }
+            while Numbers.last() == 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
+            spatter.Cache.clear("slow")
+            let new = slow_answer(ask, 0)
+            (std.tasks.Task.join_ok(move first), new)
+        }
+        assert old == "number 1" && new == "number 2"
+        assert slow_answer(ask, 0) == "number 2"
+    }
+}
+
+@derive(http.Query)
+priv struct Search { pub q: str, pub limit: Option<u64> }
+
+@derive(spatter.Api)
+priv service Finder {
+    @http.get(path: "/find")
+    @http.query_struct(search)
+    @spatter.cache(seconds: 60, tag: "find")
+    fn find(search: Search) -> str
+}
+
+priv layer Finder.Real: Finder needs { Numbers } {
+    fn find(search: Search) -> str { "${search.q} ${search.limit ?? 0} ${Numbers.next()}" }
+}
+
+/// The same API at an address for each shop.
+@derive(spatter.Api)
+priv service Mall {
+    @http.mount(path: "/shops/{id}")
+    fn finder(id: u64, mut r: http.At<Finder.Http.Routes>) -> http.Response
+}
+
+priv layer Mall.Real: Mall needs { Finder, spatter.Cache } {
+    fn finder(id: u64, mut r: http.At<Finder.Http.Routes>) -> http.Response { Finder.Http.handle(mut r).with_header("X-Shop", "$id") }
+}
+
+test "a mounted API keeps answers for each address" {
+    provide { Mall.Real, Mall.Http.App, Finder.Real, Numbers.Counted, spatter.Defaults } {
+        let first = look("/shops/1/find?q=a")
+        assert body_of(first) == "a 0 1" && first.header("X-Shop") == .Some("1")
+        assert body_of(look("/shops/2/find?q=a")) == "a 0 2" && body_of(look("/shops/1/find?q=a")) == "a 0 1"
+    }
+}
+
+test "answers of an API are kept, and all fields of a query count" {
+    provide { Finder.Real, Finder.Http.App, Numbers.Counted, spatter.Defaults } {
+        assert body_of(look("/find?q=a")) == "a 0 1"
+        assert body_of(look("/find?q=a")) == "a 0 1"
+        assert body_of(look("/find?q=a&limit=2")) == "a 2 2"
+        assert body_of(look("/find?q=b")) == "b 0 3"
+        spatter.Cache.clear("find")
+        assert body_of(look("/find?q=a")) == "a 0 4"
+    }
+}

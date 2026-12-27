@@ -2,7 +2,7 @@
 
 This guide says what you know from [Laravel Rust](https://laravel.com/rust/docs/installation) is called here, and where spatter differs. It was written in December 2026, when Laravel Rust was in beta, so details there may have changed. Coming from Laravel in PHP? There is [a guide for that](coming-from-laravel.md) too.
 
-Both are compiled, typed and deployed as one program. Spatter is much smaller. It does JSON APIs and [pages](pages.md), with nothing like Inertia, workflows, mail or cache.
+Both are compiled, typed and deployed as one program. Spatter is much smaller. It does JSON APIs and [pages](pages.md), with nothing like Inertia, workflows, mail or a cache for your own data.
 
 | Laravel Rust | Spatter |
 |---|---|

@@ -58,7 +58,7 @@ priv fn token_in(req: http.Request) -> str {
 pub layer Csrf.Checked: Csrf needs { AppState, std.Log } {
     fn token() -> str {
         if !AppState.options().csrf_tokens { return "" }
-        AppState.keep(PERSONAL, "1")
+        AppState.keep(PERSONAL, PERSONAL_YES)
         let id = AppState.kept(CSRF_COOKIE) ?? AppState.cookie(CSRF_COOKIE) ?? ""
         if id == "" {
             id = AppState.unique()

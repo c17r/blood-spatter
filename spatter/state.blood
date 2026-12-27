@@ -4,9 +4,11 @@
 namespace spatter
 
 /// What spatter's own layers stand on: a silent log, [[AppState]], plain error pages, checks and
-/// messages for forms, and no background jobs or list of sign-ins. Part of [[spatter.Defaults]].
+/// messages for forms, and no background jobs or list of sign-ins, live updates, and answers
+/// kept in memory. Part of [[spatter.Defaults]].
 /// An app that lists layers of its choice instead of those lists this one last.
 pub bundle spatter.Base = {
+    Live.InMemory, Cache.InMemory,
     Csrf.Checked, Message.InCookie, Auth.SignIns.NotKept, AppState.Memory, ErrorPage.Plain, std.Log.Null,
     spatter.Jobs.Handlers.None, spatter.Jobs.Source.None,
     Files.InMemory, Arrivals.Memory
@@ -19,6 +21,8 @@ pub struct Caller { pub name: str, pub roles: Vec<str> }
 /// The settings layers need. [[run]] fills them in.
 pub struct AppOptions {
     pub secret: str = "",
+    /// Most memory for answers kept by [[spatter.cache]]. `0` keeps none.
+    pub cache_bytes: u64 = 104857600,
     /// Random, and new every time the app starts.
     pub seed: str = "",
     pub token_seconds: u64 = 3600,
@@ -35,6 +39,8 @@ pub struct AppOptions {
     pub docs_title: str = "API",
     pub docs_version: str = "1.0.0",
     pub public_folder: str = "public",
+    /// Whether to tell about mistakes that only matter to whoever writes the app.
+    pub development: bool = false,
     /// Differs every time the app starts, if pages should reload themselves then. Otherwise empty.
     pub refresh: str = "",
     /// Largest file in a form, in bytes, for fields that don't say.
@@ -67,6 +73,8 @@ pub shareable service AppState default AppState.Memory {
     fn cookie(name: str) -> Option<str>
     /// Adds a `Set-Cookie` value to the answer, in place of one for the same cookie.
     fn set_cookie(line: str) -> ()
+    /// Whether something in this request set a cookie.
+    fn sets_cookies() -> bool
     /// Remembers something until the request ends.
     fn keep(key: str, value: str) -> ()
     fn kept(key: str) -> Option<str>
@@ -135,6 +143,10 @@ priv fn finish_task(mut tasks: Vec<TaskState>, job: u64) -> RequestEnd {
 
 /// The note that says the answer is only for whoever asked.
 priv const PERSONAL: str = "personal"
+priv const PERSONAL_YES: str = "1"
+/// Personal only because the page would have shown a message if there had been one. [[spatter.cache]] may
+/// keep it, because it asks for fresh ones for those who have a message.
+priv const PERSONAL_NO_MESSAGE: str = "no message"
 
 priv fn note_in(notes: Vec<(str, str)>, key: str) -> Option<str> {
     for (k, value) in notes { if k == key { return .Some(value.clone()) } }
@@ -209,6 +221,10 @@ pub layer AppState.Memory: AppState {
             s.tasks[i].cookies.retain({ c => cookie_name(c) != name })
             s.tasks[i].cookies.push(line.clone())
         })
+    }
+    fn sets_cookies() -> bool {
+        let job = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { s => match task_at(s.tasks, job) { .Some(i) => !s.tasks[i].cookies.is_empty(), .None => false } })
     }
     fn keep(key: str, value: str) -> () {
         let job = std.tasks.job_id()

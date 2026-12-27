@@ -79,6 +79,9 @@ pub struct Settings {
     /// The folder [[spatter.PublicFiles]] serves.
     @config.Config(key: "public.folder")
     pub public_folder: str = "public",
+    /// Most memory for answers kept by [[spatter.cache]], in MB. `0` keeps none.
+    @config.Config(key: "cache.max_mb")
+    pub cache_mb: u64 = 100,
     /// Largest file accepted in a form, in MB, unless its field has a limit of its own.
     @config.Config(key: "uploads.max_mb")
     pub upload_mb: u64 = 10,

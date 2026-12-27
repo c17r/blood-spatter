@@ -110,13 +110,13 @@ Someone who sends a [file](forms.md#files) over a slow connection keeps a worker
 
 Files wait in the system's temporary folder until your app saves them, so there has to be room. `UPLOADS__TEMP` names another folder. On the same disk as the final place, saving takes no time, because nothing is copied. Your proxy has a limit too: nginx refuses more than 1 MB unless you set `client_max_body_size`.
 
-Blood's server keeps at most 10,000 connections open, and closes any beyond that without an answer. Spatter has no setting for it. The operating system's limit on open files (`ulimit -n`) counts too, and is often lower: 1,024 on many Linux servers. With systemd, raise it with `LimitNOFILE=20000` under `[Service]`.
+Blood's server keeps at most 10,000 connections open, and closes any beyond that without an answer. Spatter has no setting for it. Each open page with [live updates](live.md) has one. The operating system's limit on open files (`ulimit -n`) counts too, and is often lower: 1,024 on many Linux servers. With systemd, raise it with `LimitNOFILE=20000` under `[Service]`.
 
 Checking a password takes about 0.2 seconds of a processor's time on purpose, so many people signing in at once still slow everyone down. Do slow work such as sending e-mail in a [background job](jobs.md).
 
 SQLite lets many requests read at once and one write at a time. The others wait up to 5 seconds, and then get a `500`.
 
-With PostgreSQL you can run several copies of the app behind the proxy. With SQLite, run one. Rate limits count per copy.
+With PostgreSQL you can run several copies of the app behind the proxy. With SQLite, run one. Rate limits count per copy, [kept answers](caching.md) belong to one copy, and [live messages](live.md) only reach browsers connected to the copy that sent them.
 
 ## Backups
 

@@ -18,6 +18,8 @@ spatter dev                   # runs it, and restarts it whenever you save a fil
 - [Pages](docs/pages.md): HTML, layouts, error pages and public files
 - [Forms and sessions](docs/forms.md): forms, messages, sessions and sign-in pages
 - [Background jobs](docs/jobs.md): work after the response, again when it fails, or on a schedule
+- [Live updates](docs/live.md): pages that change by themselves
+- [Response caching](docs/caching.md): keeping answers for a while
 - [Running in production](docs/production.md): Docker, HTTPS, restarts and backups
 - [Reference](spatter/README.md): every feature and setting
 

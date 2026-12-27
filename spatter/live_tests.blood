@@ -1,0 +1,163 @@
+/// Live updates, in memory and over real connections.
+namespace spatter
+
+@derive(spatter.Pages)
+priv service Parcels {
+    @http.get(path: "/parcels/{id}")
+    fn show(id: u64) -> html.Html
+
+    @http.get(path: "/forgot")
+    fn forgot() -> html.Html
+
+    @http.get(path: "/parcels/{id}/live")
+    fn follow(id: u64) -> http.Response
+
+    @http.get(path: "/mine/live")
+    @spatter.auth
+    fn mine() -> http.Response
+
+    @http.post(path: "/parcels/{id}/{text}")
+    fn change(id: u64, text: str) -> html.Html
+}
+
+priv layer Parcels.Real: Parcels needs { spatter.Live } {
+    fn show(id: u64) -> html.Html {
+        html"<html><head>${spatter.live_script()}</head><body><p id=\"state\" data-live=\"/parcels/$id/live\">packed</p></body></html>"
+    }
+    fn forgot() -> html.Html { html"<p id=\"state\" data-live=\"/parcels/1/live\">packed</p>" }
+    fn follow(id: u64) -> http.Response { spatter.Live.on("parcel-$id") }
+    fn mine() -> http.Response { spatter.Live.on("mine") }
+    fn change(id: u64, text: str) -> html.Html { spatter.Live.send("parcel-$id", text); html"changed" }
+}
+
+bundle ParcelLayers = { Parcels.Real, Parcels.Http.App, spatter.Auth.Test, spatter.Defaults }
+
+test "a stream is an ordinary route" {
+    provide { ParcelLayers } {
+        let res = http.call(.Get, "/parcels/1/live")
+        assert res.status == 200 && res.content_type == "text/event-stream" && res.header("Cache-Control") == .Some("no-store")
+        assert res.header(LIVE_MARK) == .Some(topic_key("parcel-1"))
+        assert outcome_of(res) is .Sse { .. }
+        let stranger = http.call(.Get, "/mine/live")
+        assert stranger.status == 401 && stranger.header(LIVE_MARK) is .None
+        // Nobody listens, and that is fine.
+        assert http.call(.Post, "/parcels/1/sent").status == 200
+    }
+}
+
+test "the script is there, and browsers may keep it" {
+    provide { ParcelLayers } {
+        let page = body_of(http.call(.Get, "/parcels/1"))
+        let address = page.split("src='")[1].split("'")[0].clone()
+        assert address.starts_with("/spatter/live.js?v=") && page.contains(" defer></script>")
+        let res = http.call(.Get, address)
+        assert res.status == 200 && res.content_type.starts_with("text/javascript") && res.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert http.call(.Get, "/spatter/live.js?v=old").header("Cache-Control") == .Some("no-cache")
+        assert http.call(.Post, address).status == 404
+    }
+}
+
+test "pages without the script are only told about in development" {
+    let ring = log.Ring.Buffer.new(16)
+    defer log.Ring.Buffer.close(move ring)
+    provide { std.sys.Clock.Fixed, ParcelLayers, log.Ring(ring) } {
+        for (development, path, told) in [(true, "/forgot", 1u64), (true, "/parcels/1", 0u64), (false, "/forgot", 0u64)] {
+            AppState.configure(AppOptions { development })
+            let _ = http.call(.Get, path)
+            assert ring.drain().filter({ r => r.kind is .Event && r.msg.contains("data-live") }).len() == told
+        }
+        spatter.Live.send("x", "y".repeat(70000))
+        assert ring.drain().any({ r => r.kind is .Event && r.msg.contains("70000 bytes") })
+    }
+}
+
+/// Reads from `fd` until `text` came or nothing more does.
+priv fn read_until(fd: std.os.Fd, text: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        if (std.bytes.to_str(got.view_of()) ?? "").contains(text) { break }
+        let count = std.sys.Net.recv_upto(fd, mut got, 65536) catch { _ => 0 }
+        if count == 0 { break }
+    }
+    std.bytes.to_str(got.view_of()) ?? "?"
+}
+
+/// Follows `path`, has each of `then` sent, and reads until `word` arrives.
+priv fn follow_on(port: u16, path: str, then: Vec<str>, word: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let start = read_until(fd, "event: spatter")
+        for t in then { let _ = ask(port, "POST $t HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+        "$start${read_until(fd, "data: $word\n")}"
+    } catch { _ => "no answer" }
+}
+
+priv fn visit_streams(handle: http.ServerHandle) -> Vec<str> needs { spatter.LiveConnections, std.sys.Net, std.tasks.Tasks } {
+    let port = handle.port()
+    let out = [
+        follow_on(port, "/parcels/1/live", ["/parcels/2/lost", "/parcels/1/sent"], "sent"),
+        follow_on(port, "/parcels/1/live", ["/parcels/1/arrived"], "arrived"),
+        ask(port, "GET /mine/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        ask(port, "HEAD /parcels/1/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ]
+    // One that has been open for 30 minutes, and one that still is when the server stops.
+    for stop in [false, true] {
+        while spatter.LiveConnections.count() > 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
+        out.push(scope {
+            let last = fork { ask(port, "GET /parcels/3/live HTTP/1.1\r\nHost: x\r\n\r\n") }
+            while spatter.LiveConnections.count() == 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
+            if stop { handle.shutdown() } else { spatter.LiveConnections.end_overdue(std.perf.now_ns() + LIVE_NS) }
+            std.tasks.Task.join_ok(move last)
+        })
+    }
+    out
+}
+
+priv fn streams_on_a_server() -> Vec<str> needs {
+    http.App, http.SseHub, AppState, Arrivals, Files, LiveConnections, spatter.Jobs.Handlers, spatter.Jobs.Source, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals
+} fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 1000 })?
+    defer handle.release()
+    scope {
+        let visitor = fork { visit_streams(handle) }
+        serve(move server, signals, 100, 2, JobOptions {}) catch { _ => {} }
+        std.tasks.Task.join_ok(move visitor)
+    }
+}
+
+/// How long ago the last message was, by what a stream says first.
+priv fn age_in(answer: str) -> u64 { std.num.parse_u64(answer.split("event: spatter\ndata: ")[1].split("\n")[0]) ?? 0 }
+
+test "messages arrive over a real connection, and streams end" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.tasks.PoolTasks, std.sys.SystemProcess,
+        ParcelLayers
+    } {
+        spatter.Live.send("parcel-9", "before")
+        let answers = streams_on_a_server()?
+        assert answers[0].starts_with("HTTP/1.1 200") && std.text.lower(answers[0]).contains("content-type: text/event-stream")
+        assert !answers[0].contains(LIVE_MARK) && !answers[0].contains("lost") && answers[0].contains("data: sent\n")
+        // Whoever connects learns of the message before.
+        assert age_in(answers[1]) < 5000 && answers[1].contains("data: arrived\n")
+        assert answers[2].starts_with("HTTP/1.1 401")
+        assert answers[3].starts_with("HTTP/1.1 200") && !answers[3].contains("data:")
+        assert answers[4].contains("event: spatter") && answers[5].contains("event: spatter")
+    }
+}
+
+@derive(spatter.Jobs)
+priv service Reports { fn make(id: u64) -> () }
+
+priv layer Reports.Test: Reports needs { spatter.Live } { fn make(id: u64) -> () { spatter.Live.send("report-$id", "ready") } }
+
+test "a background job can send a message" {
+    provide { spatter.Jobs.Memory, Reports.Test, Reports.Jobs, spatter.Base } {
+        Reports.Queue.make(7)?
+        assert spatter.Jobs.run_all()? == 1 && spatter.Jobs.failed()?.is_empty()
+    }
+}

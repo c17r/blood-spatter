@@ -1,17 +1,20 @@
-/// Compile-time half of [[auth]] and [[limit]]: the checks [[spatter.Api]] puts in front of the
+/// Compile-time half of [[auth]], [[limit]] and [[spatter.cache]]: the checks [[spatter.Api]] puts in front of the
 /// endpoints that ask for them, and the one [[spatter.Pages]] puts in front of what changes something.
 ///
 /// They go into `{T}.Http.handle`, which every route of the service passes, also when another service
 /// mounts it. They run before anything of the request is read, so a stranger learns nothing about
 /// what an endpoint expects. `{T}.Http.handle` and `{T}.Http.App` then need [[User]] and [[Limits]], so an
-/// app that provides neither doesn't compile.
+/// app that provides neither doesn't compile. A cache comes after them, right around the endpoint.
 namespace spatter
 
 /// What one `@spatter.auth(..)` asks for.
 priv struct Demand { priv role: str, priv policy: Option<std.meta.Def> }
 
 /// What stands in front of one operation.
-priv struct Guard { priv op: str, priv demands: Vec<Demand>, priv per_minute: u64, priv same_site: bool }
+priv struct Guard { priv op: str, priv demands: Vec<Demand>, priv per_minute: u64, priv same_site: bool, priv cache: Option<CacheRule> }
+
+/// What `@spatter.cache(..)` says, and the parameters and headers that make a difference.
+priv struct CacheRule { priv seconds: u64, priv tag: str, priv params: Vec<str>, priv headers: Vec<str> }
 
 priv fn refuse_op(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
 
@@ -55,16 +58,99 @@ priv fn limit_of(attrs: Vec<std.meta.Attr>, limit: std.meta.Def, op: str) -> u64
     per_minute
 }
 
+/// The [[spatter.cache]] attribute in `attrs`. What the parameters add comes from [[add_inputs]].
+priv fn cache_of(attrs: Vec<std.meta.Attr>, by: std.meta.Def, op: str) -> Option<CacheRule> fails { std.meta.Refused } {
+    let found: Option<CacheRule> = .None
+    for a in attrs {
+        if a.by.id != by.id { continue }
+        let rule = CacheRule { seconds: 0, tag: "", params: [], headers: [] }
+        for arg in a.args {
+            match arg.key {
+                "seconds" => {
+                    let .Int { value } = arg.value else { fail refuse_op(op, "`seconds` of `@spatter.cache` is a number: `seconds: 60`") }
+                    if value < 1 || value > 31536000 { fail refuse_op(op, "`seconds` of `@spatter.cache` must be from 1 to 31536000, which is a year") }
+                    rule.seconds = value.to_u64()
+                },
+                "tag" => {
+                    let .Str { value } = arg.value else { fail refuse_op(op, "`tag` of `@spatter.cache` is a text: `tag: \"products\"`") }
+                    rule.tag = value.clone()
+                },
+                "vary" => {
+                    let .Str { value } = arg.value else { fail refuse_op(op, "`vary` of `@spatter.cache` is a text: `vary: \"Accept-Language\"`") }
+                    for part in value.split(",") {
+                        let name = std.text.lower(part.trim())
+                        if name == "" || name == "*" { fail refuse_op(op, "`vary` of `@spatter.cache` names headers, with commas between them") }
+                        if name == "cookie" || name == "authorization" { fail refuse_op(op, "`$name` says who is asking, and answers for one person aren't kept") }
+                        if !rule.headers.contains(name) { rule.headers.push(name) }
+                    }
+                },
+                other => fail refuse_op(op, "`@spatter.cache` has no `$other`: it takes `seconds`, `tag` and `vary`"),
+            }
+        }
+        if rule.seconds == 0 { fail refuse_op(op, "say how long: `@spatter.cache(seconds: 60)`") }
+        found = .Some(rule)
+    }
+    found
+}
+
+/// Adds to `rule` what `of` reads of a request, going by what `exprs` say about it for the contract.
+priv fn add_inputs(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>, of: std.meta.OpSig, mut rule: CacheRule) fails { std.meta.Refused } {
+    let op = of.sig
+    let make_param = std.meta.declared_use(s, "http.internal.make_param")?
+    let make_endpoint = std.meta.declared_use(s, "http.internal.make_endpoint")?
+    let several = bound_by(s, of, "http.query_struct")?
+    let known: Vec<str> = []
+    let inputs: Vec<(str, str)> = []
+    let here = false
+    for e in exprs {
+        let std.meta.ExprNode.Call { callee, args, .. } = e else { continue }
+        if callee.id == make_param.id {
+            let name = text_at(exprs, args[0].value)
+            let wire = text_at(exprs, args[1].value)
+            let .EnumInit { variant, .. } = exprs[args[2].value.id] else { continue }
+            known.push(name.clone())
+            inputs.push((variant.clone(), if several.contains(name) { "*" } else { wire }))
+        }
+        if callee.id == make_endpoint.id {
+            // The parameters of an endpoint come right before it.
+            if text_at(exprs, args[0].value) == op.name { here = true; break }
+            known = []
+            inputs = []
+        }
+    }
+    if !here { fail refuse_op(op.name, "spatter can't find the parameters of this endpoint, so it can't keep its answers") }
+    for p in op.params {
+        if !known.contains(p.name) { fail refuse_op(op.name, "`@spatter.cache` can't tell what `${p.name}` is used for. Declare the parameters and headers you need instead of the whole request") }
+    }
+    for (place, wire) in inputs {
+        match place {
+            "Path" => {},
+            "Query" => rule.params.push(wire.clone()),
+            "Header" => if !rule.headers.contains(std.text.lower(wire)) { rule.headers.push(std.text.lower(wire)) },
+            "Cookie" => fail refuse_op(op.name, "`@spatter.cache` is for answers that are the same for everyone, and this endpoint reads the cookie `$wire`"),
+            _ => fail refuse_op(op.name, "`@spatter.cache` doesn't go with a body"),
+        }
+    }
+}
+
+/// The text that expression `at` is.
+priv fn text_at(exprs: Vec<std.meta.ExprNode>, at: std.meta.Expr) -> str {
+    match exprs[at.id] { .Str { value } => value.clone(), .Lit { lit: .Str { value } } => value.clone(), _ => "" }
+}
+
 priv fn is_public(attrs: Vec<std.meta.Attr>) -> bool {
     attrs.any({ a => a.args.any({ arg => arg.key == "public" && arg.value is .Bool { value: true } }) })
 }
 
 /// What each operation asks for, the service's own demands first.
-priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def, pages: bool) -> Vec<Guard> fails { std.meta.Refused } {
+priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def, exprs: Vec<std.meta.ExprNode>, pages: bool) -> Vec<Guard> fails { std.meta.Refused } {
     let std.meta.DefShape.Service { ops, attrs, .. } = std.meta.def_info(s, s.target).shape else { return [] }
     if limit_of(attrs, limit, "")? > 0 {
         fail std.meta.Refused { field: "", reason: "`@spatter.limit` goes on an endpoint. For the whole app, set `limit.per_minute`" }
     }
+    let keeps = std.meta.declared_use(s, "spatter.cache")?
+    if attrs.any({ a => a.by.id == keeps.id }) { fail std.meta.Refused { field: "", reason: "`@spatter.cache` goes on each function whose answers may be kept" } }
+    let get = std.meta.declared_use(s, "http.get")?
     let exempt = std.meta.declared_use(s, "spatter.from_other_sites")?
     if attrs.any({ a => a.by.id == exempt.id }) { fail std.meta.Refused { field: "", reason: "`@spatter.from_other_sites` goes on a function" } }
     let changing: Vec<u64> = []
@@ -83,7 +169,15 @@ priv fn guards_of(s: std.meta.Schema, auth: std.meta.Def, limit: std.meta.Def, p
         if exempted && !pages { fail refuse_op(name, "`@spatter.from_other_sites` is for `spatter.Pages`: an API doesn't check which site a request comes from") }
         if exempted && !changes { fail refuse_op(name, "only what changes something is checked, so `@spatter.from_other_sites` goes with `@http.post`, `put`, `patch` or `delete`") }
         let same_site = pages && changes && !exempted
-        if !demands.is_empty() || per_minute > 0 || same_site { out.push(Guard { op: name.clone(), demands, per_minute, same_site }) }
+        let cache = cache_of(op.attrs, keeps, name)?
+        if cache is .Some(found) {
+            let rule = found.clone()
+            if !op.attrs.any({ a => a.by.id == get.id }) { fail refuse_op(name, "`@spatter.cache` goes with `@http.get`") }
+            if !demands.is_empty() { fail refuse_op(name, "`@spatter.cache` is for answers that are the same for everyone, and this endpoint is only for some. Leave out the cache, or the `@spatter.auth`") }
+            add_inputs(s, exprs, op, mut rule)?
+            cache = .Some(rule)
+        }
+        if !demands.is_empty() || per_minute > 0 || same_site || cache is .Some(_) { out.push(Guard { op: name.clone(), demands, per_minute, same_site, cache }) }
     }
     out
 }
@@ -127,7 +221,7 @@ priv fn route_roots(s: std.meta.Schema, exprs: Vec<std.meta.ExprNode>) -> Vec<u6
 /// Puts the checks into the API in `plan`. Leaves an API without any as it is.
 priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let std.meta.DerivePlan.Items { types, pats, exprs, items } = plan else { return plan.clone() }
-    let guards = guards_of(s, std.meta.declared_use(s, "spatter.auth")?, std.meta.declared_use(s, "spatter.limit")?, pages)?
+    let guards = guards_of(s, std.meta.declared_use(s, "spatter.auth")?, std.meta.declared_use(s, "spatter.limit")?, exprs, pages)?
     if guards.is_empty() { return plan.clone() }
 
     let option = std.meta.declared_use(s, "std.Option")?
@@ -140,6 +234,7 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
     let asks_user = false
     let asks_limits = false
     let asks_site = false
+    let asks_cache = false
     let guarded: Vec<u64> = []
     let with_files = ops_with_files(s)?
 
@@ -155,6 +250,20 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
         // The checks take the place of the route, which moves inside them. Built from the inside
         // out: the limit is checked first, then demands in the order they were written.
         let go = std.meta.push_expr(mut b, exprs[at].clone())
+        if g.cache is .Some(rule) {
+            asks_cache = true
+            let moved = std.meta.CallArg { convention: .Move, value: go }
+            let kept = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: std.meta.declared_use(s, "spatter.internal.keep_answer")?, type_args: [], has_member: false, member: "", args: [moved] })
+            let r = std.meta.param(mut b, 0u32)
+            let req = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: "req", base: r })
+            let endpoint = std.meta.str_lit(mut b, "$service.${g.op}")
+            let seconds = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: rule.seconds })
+            let tag = std.meta.str_lit(mut b, rule.tag)
+            let params = texts(mut b, rule.params)
+            let headers = texts(mut b, rule.headers)
+            let check = call(mut b, std.meta.declared_use(s, "spatter.internal.cached")?, [], [req, endpoint, seconds, tag, params, headers])
+            go = unless_refused(mut b, option, check, kept)
+        }
         let i = g.demands.len()
         while i > 0 {
             i -= 1
@@ -193,7 +302,14 @@ priv fn guard_routes(s: std.meta.Schema, plan: std.meta.DerivePlan, pages: bool)
     if asks_user { more.push(named(mut b, std.meta.declared_use(s, "spatter.User")?, [])) }
     if asks_limits { more.push(named(mut b, std.meta.declared_use(s, "spatter.Limits")?, [])) }
     if asks_site { more.push(named(mut b, std.meta.declared_use(s, "spatter.Csrf")?, [])) }
+    if asks_cache { more.push(named(mut b, std.meta.declared_use(s, "spatter.Cache")?, [])) }
     .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: with_needs(s, items, b.types, more) }
+}
+
+priv fn texts(mut b: std.meta.Builder, all: Vec<str>) -> std.meta.Expr {
+    let items: Vec<std.meta.Expr> = []
+    for t in all { items.push(std.meta.str_lit(mut b, t)) }
+    list(mut b, items)
 }
 
 /// `items` with `more` in the `needs` of the function that handles requests and of its layer, unless

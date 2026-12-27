@@ -3,14 +3,14 @@
 /// Covers [[spatter.Defaults]], [[RequestLog]], [[SecurityHeaders]], [[ProblemErrors]], [[Health]].
 namespace spatter
 
-/// Request log, cookies, security headers, error pages, `/health`, and API docs in development.
+/// Request log, cookies, security headers, error pages, `/health`, the script for live updates, and API docs in development.
 ///
 /// Goes last in `provide`, because the last layer listed sees the request first. To leave one out,
-/// list the others instead: `spatter.Health, spatter.ProblemErrors, spatter.RequestCookies, spatter.RequestLog, spatter.Base`.
+/// list the others instead: `spatter.Health, spatter.LiveScript, spatter.ProblemErrors, spatter.RequestCookies, spatter.RequestLog, spatter.Base`.
 ///
 /// `spatter.Base` has the silent log underneath, so tests need no host. `spatter.Host` puts a real
 /// one on top of it.
-pub bundle spatter.Defaults = { Docs, Health, ProblemErrors, SecurityHeaders, RequestCookies, RequestLog, spatter.Base }
+pub bundle spatter.Defaults = { Docs, Health, LiveScript, ProblemErrors, SecurityHeaders, RequestCookies, RequestLog, spatter.Base }
 
 priv fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "?" }
 

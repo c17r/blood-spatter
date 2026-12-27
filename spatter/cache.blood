@@ -1,0 +1,232 @@
+/// Keeping answers for a while, so that a function doesn't make the same one again and again.
+///
+/// Covers [[spatter.cache]], [[spatter.Cache]].
+namespace spatter
+
+/// Keeps the answer of an endpoint for `seconds`, for everyone who asks for the same.
+///
+///     @http.get(path: "/products")
+///     @spatter.cache(seconds: 60, tag: "products")
+///     fn products(page: Option<u64>) -> html.Html
+///
+/// The same is the same host, path, and parameters the function declares, and the same values of the
+/// headers named in `vary: "Accept-Language"`. Signed-in callers always get a fresh answer. An
+/// answer isn't kept unless its status is `200`, nor when it sets a cookie, uses the session, shows a
+/// message or a form token, says `Cache-Control: private` or `no-store`, or is larger than 1 MB.
+///
+/// When many ask at once, the function runs once and the others wait for its answer.
+pub trait cache {}
+
+/// The answers kept for [[spatter.cache]], in this process. Part of [[spatter.Base]].
+pub shareable service Cache {
+    /// Forgets every answer with this `tag`. Do this after the change, and before telling anyone
+    /// with [[spatter.Live]].
+    fn clear(tag: str) -> ()
+    /// The answer kept for `ask`, or `None` when whoever asks has to make it, and then gives it to `keep`.
+    fn find(ask: CacheAsk) -> Option<http.Response>
+    fn keep(move res: http.Response) -> http.Response
+}
+
+/// What someone asks for.
+pub struct CacheAsk {
+    /// Everything that makes a difference for the answer.
+    pub key: str,
+    pub tag: str,
+    pub seconds: u64,
+    /// The names of the headers in `key`, in small letters.
+    pub vary: Vec<str>,
+    /// `If-None-Match`: the answers the browser has.
+    pub has: str,
+}
+
+priv const CACHE_ENTRY: u64 = 1048576
+/// What an answer takes besides its text.
+priv const CACHE_EXTRA: u64 = 512
+/// How long it is remembered that an answer couldn't be kept. Meanwhile, nobody waits for one.
+priv const CACHE_NEVER_NS: u64 = 10000000000
+/// Longest wait for someone else's answer, in nanoseconds.
+priv const CACHE_WAIT_NS: u64 = 30000000000
+
+/// `answer` is `None` for one that couldn't be kept.
+priv struct Kept { priv answer: Option<http.Response>, priv size: u64, priv until: u64, priv used: u64 }
+
+/// Someone who is making an answer.
+priv struct Making { priv ask: CacheAsk, priv key: str }
+
+priv struct CacheState {
+    priv kept: std.Map<str, Kept>,
+    /// The size of all of them together.
+    priv size: u64,
+    /// How often each tag was cleared. That is part of the key, so nobody finds what was there before, and
+    /// nobody waits for an answer that was begun before.
+    priv cleared: std.Map<str, u64>,
+    /// By task.
+    priv making: std.Map<u64, Making>,
+    /// Which task makes the answer that others wait for, and since when.
+    priv first: std.Map<str, (u64, u64)>,
+}
+
+/// What to do about a question.
+priv enum Finding { Found(http.Response), Make, Wait }
+
+priv fn look_up(mut s: CacheState, ask: CacheAsk, job: u64, waited: bool, now: u64) -> Finding {
+    if !s.cleared.contains(ask.tag) { let _ = s.cleared.insert(ask.tag.clone(), 0) }
+    let key = hash_of("${s.cleared.get_cloned(ask.tag) ?? 0} ${ask.key}")
+    let lead = true
+    if s.kept.get_cloned(key) is .Some(k) {
+        if k.until <= now { drop_answer(mut s, key) } else {
+            let answer = k.answer.clone()
+            k.used = now
+            let _ = s.kept.insert(key.clone(), k)
+            match move answer { .Some(res) => return .Found(res), .None => lead = false }
+        }
+    }
+    if lead {
+        if s.first.get_cloned(key) is .Some(other) && !waited && other.1 + CACHE_WAIT_NS > now { return .Wait }
+        let _ = s.first.insert(key.clone(), (job, now))
+    }
+    let _ = s.making.insert(job, Making { ask: ask.clone(), key })
+    .Make
+}
+
+priv fn drop_answer(mut s: CacheState, key: str) {
+    if s.kept.remove(key) is .Some(old) { s.size -= old.size }
+}
+
+/// Makes room when there is more than `max`: what is over goes first, and then what wasn't used for longest. A
+/// tenth more than needed, so that it doesn't happen each time.
+priv fn make_room(mut s: CacheState, max: u64, now: u64) {
+    if s.size <= max { return }
+    let over = [key.clone() for (key, k) in s.kept.entries() if k.until <= now]
+    for key in over { drop_answer(mut s, key) }
+    let all = [(k.used, key.clone()) for (key, k) in s.kept.entries()]
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, key) in all {
+        if s.size <= max - max / 10 { return }
+        drop_answer(mut s, key)
+    }
+}
+
+priv fn put_answer(mut s: CacheState, m: Making, answer: Option<http.Response>, max: u64, job: u64, now: u64) {
+    if s.first.get_cloned(m.key) is .Some(f) && f.0 == job { let _ = s.first.remove(m.key) }
+    let (size, ns) = match answer {
+        .Some(res) => (body_size(res) + res.headers.len() + CACHE_EXTRA, m.ask.seconds * 1000000000),
+        .None => (CACHE_EXTRA, CACHE_NEVER_NS),
+    }
+    drop_answer(mut s, m.key)
+    s.size += size
+    let _ = s.kept.insert(m.key.clone(), Kept { answer: answer.clone(), size, until: now + ns, used: now })
+    make_room(mut s, max, now)
+}
+
+/// The size of the body of `res`, or more than fits for one that isn't there yet.
+priv fn body_size(res: http.Response) -> u64 {
+    match res.body {
+        .Empty => 0,
+        .Text(text) => text.len(),
+        .Bytes(bytes) => bytes.len(),
+        _ => CACHE_ENTRY + 1,
+    }
+}
+
+/// Whether anyone may get `res`, going by what it says itself.
+priv fn is_for_all(res: http.Response, vary: Vec<str>) -> bool {
+    if res.status != 200 || body_size(res) > CACHE_ENTRY { return false }
+    for line in res.headers.split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        let name = std.text.lower(line[0..colon])
+        let value = std.text.lower(line[colon + 1..line.len()])
+        // Spatter's own marks stand for something that isn't in the answer yet.
+        if name == "set-cookie" || name.starts_with("x-spatter-") { return false }
+        if name == "cache-control" && (value.contains("private") || value.contains("no-store")) { return false }
+        if name == "vary" && !value.split(",").all({ v => vary.contains(v.trim().clone()) }) { return false }
+    }
+    true
+}
+
+priv fn body_hash(res: http.Response, more: str) -> str {
+    let head = "$more\n${res.content_type}\n${res.headers}\n"
+    match res.body {
+        .Text(text) => hash_of("$head$text"),
+        .Bytes(bytes) => hash_of("$head${std.enc.hex_str(std.hash.blake3(bytes))}"),
+        _ => hash_of(head),
+    }
+}
+
+/// Lets browsers keep `res` as well, if they ask each time whether it is still the right one.
+priv fn with_tag(move res: http.Response, vary: Vec<str>, more: str) -> http.Response {
+    // What is added to pages later belongs to it too.
+    let tag = "W/\"${body_hash(res, more)[0..24]}\""
+    let names = std.text.lower(res.header("Vary") ?? "").split(",")
+    for v in vary { if !names.any({ n => n.trim() == v }) { res = res.with_added_header("Vary", v) } }
+    with_missing_header(with_missing_header(res, "ETag", tag), "Cache-Control", "private, no-cache")
+}
+
+/// `res`, or only that it didn't change when the browser `has` it.
+priv fn unless_known(move res: http.Response, has: str) -> http.Response {
+    if has == "" { return res }
+    let tag = plain_tag(res.header("ETag") ?? return res)
+    if has.trim() != "*" && !has.split(",").any({ t => plain_tag(t) == tag }) { return res }
+    res.status = 304
+    res.body = .Empty
+    res
+}
+
+priv fn plain_tag(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
+}
+
+pub layer Cache.InMemory: Cache needs { AppState } {
+    let state: std.sync.Mutex<CacheState> = std.sync.Mutex.new<CacheState>(CacheState {
+        kept: std.Map.new<str, Kept>(), size: 0, cleared: std.Map.new<str, u64>(), making: std.Map.new<u64, Making>(), first: std.Map.new<str, (u64, u64)>(),
+    })
+    /// Never has anything to give, so waiting for it is a way to sleep.
+    let nothing: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn clear(tag: str) -> () {
+        // A tag that isn't there has no answers, and none being made.
+        state.with({ mut s => if s.cleared.get_cloned(tag) is .Some(n) { let _ = s.cleared.insert(tag.clone(), n + 1) } })
+    }
+    fn find(ask: CacheAsk) -> Option<http.Response> {
+        if AppState.options().cache_bytes == 0 || AppState.caller() is .Some(_) || AppState.cookie(MESSAGE_COOKIE) is .Some(_) { return .None }
+        let job = std.tasks.job_id()
+        let start = std.perf.now_ns()
+        let ms = 1
+        loop {
+            let now = std.perf.now_ns()
+            match state.with({ mut s => look_up(mut s, ask, job, now - start > CACHE_WAIT_NS, now) }) {
+                .Found(res) => return .Some(unless_known(res, ask.has)),
+                .Make => return .None,
+                .Wait => {},
+            }
+            let _ = nothing.acquire_timeout(1, std.time.millis(ms))
+            if ms < 10 { ms += 1 }
+        }
+    }
+    fn keep(move res: http.Response) -> http.Response {
+        let job = std.tasks.job_id()
+        let .Some(m) = state.with({ mut s => s.making.remove(job) }) else { return res }
+        let options = AppState.options()
+        let fine = is_for_all(res, m.ask.vary) && AppState.kept(PERSONAL) != .Some(PERSONAL_YES) && !AppState.sets_cookies()
+        let out = if fine { with_tag(move res, m.ask.vary, options.refresh) } else { res }
+        state.with({ mut s => put_answer(mut s, m, if fine { .Some(out.clone()) } else { .None }, options.cache_bytes, job, std.perf.now_ns()) })
+        if fine { unless_known(out, m.ask.has) } else { out }
+    }
+}
+
+/// The answer kept for `req`, or `None` to make one. `params` are the names of the parameters in the address
+/// that count, or `*` for all of them.
+pub fn spatter.internal.cached(req: http.Request, endpoint: str, seconds: u64, tag: str, params: Vec<str>, headers: Vec<str>) -> Option<http.Response> needs { Cache } {
+    let pairs = http.internal.query_pairs(req) catch { _ => return .None }
+    let parts: Vec<str> = [endpoint.clone(), std.text.lower(req.header("Host") ?? ""), path_of(req)]
+    for p in params {
+        for (name, value) in pairs { if name == p || p == "*" { parts.push("$name=$value") } }
+        // So that nothing of one can pass for the next.
+        parts.push("")
+    }
+    for h in headers { parts.push(match req.header(h) { .Some(value) => "1$value", .None => "0" }) }
+    Cache.find(CacheAsk { key: std.json.encode(parts), tag: tag.clone(), seconds, vary: headers.clone(), has: req.header("If-None-Match") ?? "" })
+}
+
+pub fn spatter.internal.keep_answer(move res: http.Response) -> http.Response needs { Cache } { Cache.keep(move res) }
