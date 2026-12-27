@@ -1,0 +1,4 @@
+<!-- () needs { spatter.Csrf, spatter.User } -->
+<nav>
+  ${if spatter.User.signed_in() { Views.menu_member() } else { html"<a href='/account/sign-in'>Sign in</a> <a href='/account/register'>Register</a>" }}
+</nav>

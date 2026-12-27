@@ -1,6 +1,6 @@
 # Getting started
 
-This guide takes you from nothing to a tested API with a database.
+This guide takes you from nothing to a tested API with a database. To make a website, do the first step here and go on with [Build a site](site.md).
 
 > [!WARNING]
 > Spatter and Blood are early pre-alphas. Their security code is unaudited, and Blood says not to use it in production.
@@ -20,6 +20,16 @@ blood build spatter_cli.main -o ~/.blood/bin/spatter
 That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.0`. You can delete the `blood-spatter` folder.
 
 ## Create an app
+
+There are three to start from. All of them have a database and tests:
+
+| Command | What you get |
+|---|---|
+| `spatter new my-list` | An API with a list of things to do |
+| `spatter new my-shop --auth` | The same, with accounts |
+| `spatter new my-site --site` | A website with accounts: pages and forms instead of an API |
+
+This guide uses the first one:
 
 ```sh
 spatter new my-list
@@ -135,6 +145,7 @@ Users are optional. An app created without `--auth` knows nothing about them.
 
 ## Next
 
+- [Build a site](site.md): start with a website instead of an API
 - [Database](database.md): more about queries and migrations, and how to use PostgreSQL
 - [Pages](pages.md): HTML for people, with images and styles
 - [Forms and sessions](forms.md): forms with errors, messages and sign-in pages

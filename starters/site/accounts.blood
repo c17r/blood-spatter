@@ -1,0 +1,52 @@
+/// Accounts: names and passwords, and their queries.
+namespace starter_site
+
+pub type UserName = str where self.len() > 0 && self.len() <= 40
+/// The upper limit keeps anyone from making the server hash megabytes.
+pub type Password = str where self.len() >= 8 && self.len() <= 200
+
+/// Somebody else has the name already.
+@derive(Copy)
+pub struct NameTaken {}
+
+/// The name or the password is wrong. Which one is for us to know.
+@derive(Copy)
+pub struct WrongPassword {}
+
+pub service Accounts {
+    /// Makes an account.
+    fn create(name: UserName, password: Password) -> () fails { NameTaken, HashFailed, DatabaseFailed }
+    /// Checks a password. Gives the name as it was registered, because `Ada` can sign in as `ada`.
+    fn check(name: str, password: str) -> str fails { WrongPassword, HashFailed, DatabaseFailed }
+    fn set_password(name: str, password: Password) -> () fails { HashFailed, DatabaseFailed }
+}
+
+@derive(sql.Row)
+priv struct Account { pub name: str, pub password: str }
+
+pub layer Accounts.Database: Accounts needs { sql.Db, std.Log, std.sys.Random } {
+    fn create(name: UserName, password: Password) -> () fails { NameTaken, HashFailed, DatabaseFailed } {
+        let new_name: str = name.clone()
+        let hash = hash_password(password.clone())?
+        let _ = sql"INSERT INTO users(name, password) VALUES($new_name, $hash)".exec() catch {
+            sql.Error.UniqueViolation => fail NameTaken {},
+            e => fail database_failed(e),
+        }
+    }
+
+    fn check(name: str, password: str) -> str fails { WrongPassword, HashFailed, DatabaseFailed } {
+        if password.len() > 200 { fail WrongPassword {} }
+        let found = sql"SELECT name, password FROM users WHERE name = $name".query_opt<Account>() catch { e => fail database_failed(e) }
+        let .Some(account) = found else {
+            waste_time(password)?
+            fail WrongPassword {}
+        }
+        if !is_password(password, account.password)? { fail WrongPassword {} }
+        account.name.clone()
+    }
+
+    fn set_password(name: str, password: Password) -> () fails { HashFailed, DatabaseFailed } {
+        let hash = hash_password(password.clone())?
+        let _ = sql"UPDATE users SET password = $hash WHERE name = $name".exec() catch { e => fail database_failed(e) }
+    }
+}

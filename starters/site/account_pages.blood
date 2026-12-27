@@ -1,0 +1,119 @@
+/// The pages for registering, signing in and out, and changing a password.
+namespace starter_site
+
+@derive(std.Json, spatter.FormFields)
+pub struct NewAccount { pub name: UserName, pub password: Password }
+
+/// Without rules, so that signing in says nothing about what a password looks like.
+@derive(std.Json, spatter.FormFields)
+pub struct SignIn { pub name: str, pub password: str }
+
+@derive(std.Json, spatter.FormFields)
+pub struct PasswordChange { pub current_password: str, pub new_password: Password }
+
+@derive(spatter.Pages)
+pub service AccountPages {
+    @http.get(path: "/")
+    @spatter.auth
+    fn show() -> html.Html
+
+    @http.get(path: "/register")
+    fn new_account() -> html.Html
+
+    @http.post(path: "/register")
+    @http.form(form)
+    @spatter.limit(per_minute: 10)
+    fn register(form: spatter.Form<NewAccount>) -> http.Response fails { HashFailed, DatabaseFailed }
+
+    @http.get(path: "/sign-in")
+    fn sign_in_page() -> html.Html
+
+    @http.post(path: "/sign-in")
+    @http.form(form)
+    @spatter.limit(per_minute: 10)
+    fn sign_in(form: spatter.Form<SignIn>) -> http.Response fails { HashFailed, DatabaseFailed }
+
+    @http.post(path: "/sign-out")
+    fn sign_out() -> http.Response
+
+    @http.post(path: "/password")
+    @http.form(form)
+    @spatter.auth
+    @spatter.limit(per_minute: 10)
+    fn change_password(form: spatter.Form<PasswordChange>) -> http.Response fails { HashFailed, DatabaseFailed, spatter.Auth.Error }
+
+    @http.post(path: "/sign-out-everywhere")
+    @spatter.auth
+    fn sign_out_everywhere() -> http.Response fails { spatter.Auth.Error }
+}
+
+pub layer AccountPages.Real: AccountPages
+    needs { Accounts, spatter.AppState, spatter.Assets, spatter.Auth.Cookies, spatter.Auth.SignIns, spatter.Csrf, spatter.Message, spatter.User }
+{
+    fn show() -> html.Html { layout("Your account", Views.account.show(spatter.User.name(), spatter.Form.empty<PasswordChange>())) }
+
+    fn new_account() -> html.Html { layout("Register", Views.account.register(spatter.Form.empty<NewAccount>())) }
+
+    fn register(form: spatter.Form<NewAccount>) -> http.Response fails { HashFailed, DatabaseFailed } {
+        let .Some(new) = form.value else { return spatter.page(layout("Register", Views.account.register(form)), status: 422) }
+        Accounts.create(new.name, new.password) catch {
+            NameTaken {} => {
+                let again = form.with_error("name", "That name is taken")
+                return spatter.page(layout("Register", Views.account.register(again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        spatter.Auth.sign_in(new.name, [])
+        spatter.Message.set("Welcome!")
+        spatter.redirect_back("/todos")
+    }
+
+    fn sign_in_page() -> html.Html { layout("Sign in", Views.account.sign_in(spatter.Form.empty<SignIn>())) }
+
+    fn sign_in(form: spatter.Form<SignIn>) -> http.Response fails { HashFailed, DatabaseFailed } {
+        let .Some(who) = form.value else { return spatter.page(layout("Sign in", Views.account.sign_in(form)), status: 422) }
+        let name = Accounts.check(who.name, who.password) catch {
+            WrongPassword {} => {
+                let again = form.with_error("", "The name or the password is wrong")
+                return spatter.page(layout("Sign in", Views.account.sign_in(again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        spatter.Auth.sign_in(name, [])
+        // To the page that asked for it, if there was one.
+        spatter.redirect_back("/todos")
+    }
+
+    fn sign_out() -> http.Response {
+        spatter.Auth.sign_out()
+        spatter.redirect("/")
+    }
+
+    fn change_password(form: spatter.Form<PasswordChange>) -> http.Response fails { HashFailed, DatabaseFailed, spatter.Auth.Error } {
+        let name = spatter.User.name()
+        let .Some(change) = form.value else { return spatter.page(layout("Your account", Views.account.show(name, form)), status: 422) }
+        let _ = Accounts.check(name, change.current_password) catch {
+            WrongPassword {} => {
+                let again = form.with_error("current_password", "That is not your password")
+                return spatter.page(layout("Your account", Views.account.show(name, again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        Accounts.set_password(name, change.new_password)?
+        // Whoever knew the old password is out. This browser gets a new sign-in.
+        let _ = spatter.Auth.sign_out_everywhere(name)?
+        spatter.Auth.sign_in(name, [])
+        spatter.Message.set("Your password was changed, and your other devices were signed out.")
+        spatter.redirect("/account")
+    }
+
+    fn sign_out_everywhere() -> http.Response fails { spatter.Auth.Error } {
+        let _ = spatter.Auth.sign_out_everywhere(spatter.User.name())?
+        spatter.Auth.sign_out()
+        spatter.Message.set("You were signed out on all devices.")
+        spatter.redirect("/")
+    }
+}

@@ -1,0 +1,7 @@
+<!-- () needs { spatter.Csrf, spatter.User } -->
+<a href="/todos">Todos</a>
+<a href="/account">${spatter.User.name()}</a>
+<form method="post" action="/account/sign-out">
+  ${spatter.csrf_token()}
+  <button class="link">Sign out</button>
+</form>

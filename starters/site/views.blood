@@ -1,0 +1,152 @@
+/// Made from the files in `templates` by `spatter templates`. Changes here get lost.
+namespace starter_site
+
+// templates/account/register.html
+fn Views.account.register(form: spatter.Form<NewAccount>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/account/register">
+  ${spatter.csrf_token()}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Register</button>
+</form>
+<p>Do you have an account? <a href="/account/sign-in">Sign in</a></p>
+"""
+}
+
+// templates/account/show.html
+fn Views.account.show(name: str, form: spatter.Form<PasswordChange>) -> html.Html needs { spatter.Csrf } {
+html"""
+<p>You are signed in as <strong>$name</strong>.</p>
+<h2>Change your password</h2>
+<form method="post" action="/account/password">
+  <!-- For password managers, which ask whose password it is. -->
+  <input value="$name" autocomplete="username" hidden>
+  ${spatter.csrf_token()}
+  ${form.field("current_password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  ${form.field("new_password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Change password</button>
+</form>
+<p>This signs you out on your other devices.</p>
+<h2>Sign out on all devices</h2>
+<p>Use this if you forgot to sign out somewhere. It includes this device.</p>
+<form method="post" action="/account/sign-out-everywhere">
+  ${spatter.csrf_token()}
+  <button>Sign out everywhere</button>
+</form>
+"""
+}
+
+// templates/account/sign_in.html
+fn Views.account.sign_in(form: spatter.Form<SignIn>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/account/sign-in">
+  ${spatter.csrf_token()}
+  ${if form.error("") == "" { html"" } else { html"<p class='error'>${form.error("")}</p>" }}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  <button>Sign in</button>
+</form>
+<p>No account yet? <a href="/account/register">Register</a></p>
+"""
+}
+
+// templates/error.html
+fn Views.error(text: str) -> html.Html {
+html"""
+<p>$text</p>
+<p><a href="/">Back to the start</a></p>
+"""
+}
+
+// templates/home.html
+fn Views.home() -> html.Html needs { spatter.User } {
+html"""
+<p>A list of things to do, for you alone.</p>
+<p>${if spatter.User.signed_in() { html"<a class='button' href='/todos'>Open your todos</a>" } else { html"<a class='button' href='/account/register'>Get started</a>" }}</p>
+"""
+}
+
+// templates/layout.html
+fn Views.layout(title: str, menu: html.Html, message: str, body: html.Html) -> html.Html needs { spatter.Assets } {
+html"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$title</title>
+  <link rel="icon" href="${spatter.asset("/icon.svg")}">
+  <link rel="stylesheet" href="${spatter.asset("/site.css")}">
+</head>
+<body>
+  <header>
+    <a class="name" href="/">starter_site</a>
+    $menu
+  </header>
+  <main>
+    ${if message == "" { html"" } else { html"<p class='message' role='status'>$message</p>" }}
+    <h1>$title</h1>
+    $body
+  </main>
+</body>
+</html>
+"""
+}
+
+// templates/menu.html
+fn Views.menu() -> html.Html needs { spatter.Csrf, spatter.User } {
+html"""
+<nav>
+  ${if spatter.User.signed_in() { Views.menu_member() } else { html"<a href='/account/sign-in'>Sign in</a> <a href='/account/register'>Register</a>" }}
+</nav>
+"""
+}
+
+// templates/menu_member.html
+fn Views.menu_member() -> html.Html needs { spatter.Csrf, spatter.User } {
+html"""
+<a href="/todos">Todos</a>
+<a href="/account">${spatter.User.name()}</a>
+<form method="post" action="/account/sign-out">
+  ${spatter.csrf_token()}
+  <button class="link">Sign out</button>
+</form>
+"""
+}
+
+// templates/todos/edit.html
+fn Views.todos.edit(id: u64, form: spatter.Form<TodoChange>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/todos/$id">
+  ${spatter.csrf_token()}
+  ${form.field("title")}
+  ${form.field("done")}
+  <button>Save</button>
+  <a href="/todos">Cancel</a>
+</form>
+<form method="post" action="/todos/$id/remove">
+  ${spatter.csrf_token()}
+  <button class="link">Remove this todo</button>
+</form>
+"""
+}
+
+// templates/todos/list.html
+fn Views.todos.list(todos: Vec<Todo>, form: spatter.Form<NewTodo>) -> html.Html needs { spatter.Csrf } {
+html"""
+${if todos.is_empty() { html"<p>Nothing to do yet.</p>" } else { html"<ul class='todos'>${[Views.todos.row(t) for t in todos]}</ul>" }}
+<form method="post" action="/todos">
+  ${spatter.csrf_token()}
+  ${form.field("title", label: "What do you have to do?")}
+  <button>Add</button>
+</form>
+"""
+}
+
+// templates/todos/row.html
+fn Views.todos.row(todo: Todo) -> html.Html {
+html"""
+<li><a href="/todos/${todo.id}">${if todo.done { html"<s>${todo.title}</s>" } else { html"${todo.title}" }}</a></li>
+"""
+}

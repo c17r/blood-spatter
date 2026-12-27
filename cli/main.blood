@@ -5,12 +5,14 @@ namespace spatter_cli
 @derive(cli.Command)
 @cli.Command(name: "spatter", about: "Creates web apps with spatter, and runs them while you work on them")
 priv enum Command {
-    @cli.Command(help: "Create an app: a small todo API with a database and tests")
+    @cli.Command(help: "Create an app: a small todo API with a database and tests. With --site, a website")
     New {
         @cli.Command(positional: true, value_name: "NAME", help: "Name of the app and its folder")
         name: str,
         @cli.Command(help: "Add accounts: registering, signing in and out")
         auth: bool,
+        @cli.Command(help: "Create a website instead of an API: pages, forms and accounts")
+        site: bool,
     },
     @cli.Command(help: "Run the app in this folder in development mode, and restart it whenever you save a file")
     Dev,
@@ -46,7 +48,7 @@ pub fn main() {
         let code = cli.run_as<Command>("spatter", VERSION, { command =>
             try {
                 match command {
-                    .New { name, auth } => create(name, auth)?,
+                    .New { name, auth, site } => create(name, if site { .Site } else if auth { .Auth } else { .Plain })?,
                     .Dev => develop()?,
                     .Templates { check } => templates(check)?,
                 }

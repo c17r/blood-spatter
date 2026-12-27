@@ -25,4 +25,7 @@ files() {
     files shared .dockerignore .gitignore Dockerfile app.toml
     files plain README.md main.blood database.blood todos.blood todos_tests.blood
     files auth README.md main.blood database.blood todos.blood api.blood passwords.blood users.blood app_tests.blood
+    files site README.md app.toml main.blood database.blood site.blood todos.blood todo_pages.blood accounts.blood \
+        account_pages.blood passwords.blood views.blood site_tests.blood public/icon.svg public/site.css \
+        $(cd ../starters/site && find templates -name '*.html' | LC_ALL=C sort)
 } > templates.blood

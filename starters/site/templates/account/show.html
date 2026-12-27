@@ -1,0 +1,18 @@
+<!-- (name: str, form: spatter.Form<PasswordChange>) needs { spatter.Csrf } -->
+<p>You are signed in as <strong>$name</strong>.</p>
+<h2>Change your password</h2>
+<form method="post" action="/account/password">
+  <!-- For password managers, which ask whose password it is. -->
+  <input value="$name" autocomplete="username" hidden>
+  ${spatter.csrf_token()}
+  ${form.field("current_password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  ${form.field("new_password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Change password</button>
+</form>
+<p>This signs you out on your other devices.</p>
+<h2>Sign out on all devices</h2>
+<p>Use this if you forgot to sign out somewhere. It includes this device.</p>
+<form method="post" action="/account/sign-out-everywhere">
+  ${spatter.csrf_token()}
+  <button>Sign out everywhere</button>
+</form>

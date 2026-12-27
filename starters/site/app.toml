@@ -1,0 +1,13 @@
+# Settings for every environment. Put what differs in development in app.development.toml.
+# Environment variables win over both: SERVER__PORT=9000 sets server.port.
+# Never put secrets here. They belong in .env, which git ignores, or in the environment.
+
+[server]
+port = 8080
+
+[database]
+path = "starter_app.db"
+
+[auth]
+# Where people go from a page they have to sign in for.
+sign_in_page = "/account/sign-in"

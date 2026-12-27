@@ -1,0 +1,56 @@
+/// The pages with things to do. All of them are for people who are signed in.
+namespace starter_site
+
+@derive(spatter.Pages)
+@spatter.auth
+pub service TodoPages {
+    @http.get(path: "/")
+    fn list() -> html.Html fails { DatabaseFailed }
+
+    @http.post(path: "/")
+    @http.form(form)
+    fn add(form: spatter.Form<NewTodo>) -> http.Response fails { DatabaseFailed }
+
+    @http.get(path: "/{id}")
+    fn edit(id: u64) -> html.Html fails { std.NotFound, DatabaseFailed }
+
+    @http.post(path: "/{id}")
+    @http.form(form)
+    fn save(id: u64, form: spatter.Form<TodoChange>) -> http.Response fails { std.NotFound, DatabaseFailed }
+
+    @http.post(path: "/{id}/remove")
+    fn remove(id: u64) -> http.Response fails { std.NotFound, DatabaseFailed }
+}
+
+pub layer TodoPages.Real: TodoPages needs { Todos, spatter.Assets, spatter.Csrf, spatter.Message, spatter.User } {
+    fn list() -> html.Html fails { DatabaseFailed } {
+        layout("Your todos", Views.todos.list(Todos.all()?, spatter.Form.empty<NewTodo>()))
+    }
+
+    fn add(form: spatter.Form<NewTodo>) -> http.Response fails { DatabaseFailed } {
+        // An invalid form goes back with what was typed, and an error at every field that is wrong.
+        let .Some(todo) = form.value else { return spatter.page(layout("Your todos", Views.todos.list(Todos.all()?, form)), status: 422) }
+        Todos.add(todo)?
+        spatter.Message.set("Added!")
+        // Going to a page after every change keeps a reload from sending the form again.
+        spatter.redirect("/todos")
+    }
+
+    fn edit(id: u64) -> html.Html fails { std.NotFound, DatabaseFailed } {
+        let todo = Todos.get(id)?
+        layout("Change todo", Views.todos.edit(id, spatter.Form.of(TodoChange { title: Title(todo.title), done: todo.done })))
+    }
+
+    fn save(id: u64, form: spatter.Form<TodoChange>) -> http.Response fails { std.NotFound, DatabaseFailed } {
+        let .Some(change) = form.value else { return spatter.page(layout("Change todo", Views.todos.edit(id, form)), status: 422) }
+        Todos.change(id, change)?
+        spatter.Message.set("Saved!")
+        spatter.redirect("/todos")
+    }
+
+    fn remove(id: u64) -> http.Response fails { std.NotFound, DatabaseFailed } {
+        Todos.remove(id)?
+        spatter.Message.set("Removed!")
+        spatter.redirect("/todos")
+    }
+}

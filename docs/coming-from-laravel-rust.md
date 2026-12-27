@@ -6,7 +6,7 @@ Both are compiled, typed and deployed as one program. Spatter is much smaller. I
 
 | Laravel Rust | Spatter |
 |---|---|
-| `laravel new my-shop --rust` | `spatter new my-shop` |
+| `laravel new my-shop --rust` | `spatter new my-shop`, or `spatter new my-site --site` for [a website](site.md) |
 | `laravel dev` | `spatter dev` |
 | `cargo test` | `blood test` |
 | `laravel route:list` | `/docs` in the browser |

@@ -1,0 +1,7 @@
+<!-- (todos: Vec<Todo>, form: spatter.Form<NewTodo>) needs { spatter.Csrf } -->
+${if todos.is_empty() { html"<p>Nothing to do yet.</p>" } else { html"<ul class='todos'>${[Views.todos.row(t) for t in todos]}</ul>" }}
+<form method="post" action="/todos">
+  ${spatter.csrf_token()}
+  ${form.field("title", label: "What do you have to do?")}
+  <button>Add</button>
+</form>

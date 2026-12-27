@@ -1,0 +1,12 @@
+<!-- (id: u64, form: spatter.Form<TodoChange>) needs { spatter.Csrf } -->
+<form method="post" action="/todos/$id">
+  ${spatter.csrf_token()}
+  ${form.field("title")}
+  ${form.field("done")}
+  <button>Save</button>
+  <a href="/todos">Cancel</a>
+</form>
+<form method="post" action="/todos/$id/remove">
+  ${spatter.csrf_token()}
+  <button class="link">Remove this todo</button>
+</form>

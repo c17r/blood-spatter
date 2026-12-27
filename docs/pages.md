@@ -2,7 +2,7 @@
 
 Pages are what people see in a browser. You write them in Blood, and spatter sends them as HTML.
 
-This guide adds pages to an app made with `spatter new my-list`. To let people send something, go on with [Forms and sessions](forms.md).
+This guide adds pages to an app made with `spatter new my-list`. For something that is a website from the start, see [Build a site](site.md). To let people send something, go on with [Forms and sessions](forms.md).
 
 ## Write a page
 

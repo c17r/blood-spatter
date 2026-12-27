@@ -5,7 +5,7 @@ test "the starters in the command are the ones in the repository" {
     provide { std.sys.Host } {
         // Tests run where `blood test` was started: the repository or this folder.
         let starters = if std.sys.Fs.exists("starters")? { "starters" } else { "../starters" }
-        for (folder, files) in [("shared", shared_files()), ("plain", plain_files()), ("auth", auth_files())] {
+        for (folder, files) in [("shared", shared_files()), ("plain", plain_files()), ("auth", auth_files()), ("site", site_files())] {
             for f in files {
                 let there = std.sys.Fs.read_text("$starters/$folder/${f.path}")?
                 // If this fails, run cli/embed.sh.
@@ -17,15 +17,13 @@ test "the starters in the command are the ones in the repository" {
 
 test "a new app goes by its own name everywhere" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        for auth in [false, true] {
-            let name = if auth { "my-shop" } else { "my-list" }
-            let package = if auth { "my_shop" } else { "my_list" }
-            write_app(name, auth)?
+        for (name, package, starter) in [("my-list", "my_list", Starter.Plain), ("my-shop", "my_shop", Starter.Auth), ("my-site", "my_site", Starter.Site)] {
+            write_app(name, starter)?
             assert std.sys.Fs.read_text("$name/package.blood")?.contains("entry: \"$package.main\"")
             assert std.sys.Fs.read_text("$name/main.blood")?.contains("namespace $package\n")
             assert std.sys.Fs.read_text("$name/app.toml")?.contains("path = \"$package.db\"")
-            for e in std.sys.Fs.list(name)? {
-                assert !std.sys.Fs.read_text("$name/${e.name}")?.contains("starter_")
+            for f in app_files(name, starter, "") {
+                assert !std.sys.Fs.read_text("$name/${f.path}")?.contains("starter_")
             }
         }
     }
@@ -33,15 +31,26 @@ test "a new app goes by its own name everywhere" {
 
 test "only an app with accounts has a secret, and git and Docker leave it out" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        write_app("one", false)?
-        write_app("two", true)?
-        write_app("three", true)?
+        write_app("one", .Plain)?
+        write_app("two", .Auth)?
+        write_app("three", .Site)?
         assert !std.sys.Fs.exists("one/.env")?
         let secret = std.sys.Fs.read_text("two/.env")?
         assert secret.len() == "APP__SECRET=\n".len() + 64
         assert secret != std.sys.Fs.read_text("three/.env")?
         assert std.sys.Fs.read_text("two/.gitignore")?.contains("\n.env\n")
         assert std.sys.Fs.read_text("two/.dockerignore")?.contains("\n.env\n")
+    }
+}
+
+test "a new site has settings and views of its own" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        write_app("my-site", .Site)?
+        assert std.sys.Fs.read_text("my-site/app.toml")?.contains("sign_in_page")
+        assert std.sys.Fs.read_text("my-site/package.blood")?.contains("spatter-sql")
+        assert old_views("my-site")? == views_of("my-site")?
+        write_app("my-list", .Plain)?
+        assert !std.sys.Fs.read_text("my-list/package.blood")?.contains("spatter-sql")
     }
 }
 
@@ -57,7 +66,7 @@ test "an existing folder is left alone" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("shop")?
         std.sys.Fs.write("shop/notes.txt", std.bytes.of_str("mine"))?
-        let problem = try { write_app("shop", false)?; "" } catch { Problem { text } => text.clone() }
+        let problem = try { write_app("shop", .Plain)?; "" } catch { Problem { text } => text.clone() }
         assert problem == "there already is a 'shop' here"
         assert std.sys.Fs.list("shop")?.len() == 1
     }

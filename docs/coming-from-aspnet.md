@@ -5,6 +5,7 @@ Most ideas carry over. This guide says what they are called here and where spatt
 | ASP.NET | Spatter |
 |---|---|
 | `dotnet new webapi` | `spatter new my-shop` |
+| `dotnet new webapp --auth Individual` | `spatter new my-site --site`: see [Build a site](site.md) |
 | `dotnet watch` | `spatter dev` |
 | Controller or Minimal API | a `service` with `@derive(spatter.Api)` |
 | `[HttpGet("todos/{id}")]` | `@http.get(path: "/todos/{id}")` |
@@ -120,7 +121,7 @@ You write SQL, and values in it are sent as parameters. See [Database](database.
 
 ### Accounts are code in your app
 
-There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for registering and signing in into your app. It has no password reset, e-mail confirmation or lockout.
+There is no ASP.NET Identity. `spatter new my-shop --auth` puts simple code for registering and signing in into your app, and `spatter new my-site --site` adds pages for it, and for changing a password. There is no way to reset a forgotten password, no e-mail confirmation and no lockout.
 
 ### Pages are functions
 

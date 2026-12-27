@@ -1,0 +1,42 @@
+/// The home page, which pages are where, and what all of them have around them.
+namespace starter_site
+
+@derive(spatter.Pages)
+pub service Site {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.mount(path: "/todos")
+    fn todos(mut r: http.At<TodoPages.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/account")
+    fn account(mut r: http.At<AccountPages.Http.Routes>) -> http.Response
+}
+
+pub layer Site.Real: Site needs { AccountPages, TodoPages, spatter.Assets, spatter.Csrf, spatter.Limits, spatter.Message, spatter.User } {
+    fn home() -> html.Html { layout("starter_site", Views.home()) }
+    fn todos(mut r: http.At<TodoPages.Http.Routes>) -> http.Response { TodoPages.Http.handle(mut r) }
+    fn account(mut r: http.At<AccountPages.Http.Routes>) -> http.Response { AccountPages.Http.handle(mut r) }
+}
+
+/// What every page has around it: the menu, and the message the page before left.
+pub fn layout(title: str, body: html.Html) -> html.Html needs { spatter.Assets, spatter.Csrf, spatter.Message, spatter.User } {
+    let message = spatter.Message.take() ?? ""
+    Views.layout(title, Views.menu(), message, body)
+}
+
+/// What people see when something goes wrong. The menu isn't there, because an error can happen
+/// before the app knows who is asking. The rarest errors get the plain page that spatter has.
+pub layer Site.Errors: spatter.ErrorPage needs { spatter.Assets, spatter.ErrorPage } {
+    fn render(status: u16) -> html.Html {
+        let (title, text) = match status {
+            400 | 422 => ("That didn't work", "The site didn't understand this request."),
+            403 => ("Not allowed", "If you sent a form, go back, reload the page and try again."),
+            404 => ("Page not found", "There is nothing at this address."),
+            429 => ("Too many tries", "Please wait a minute and try again."),
+            500 | 503 => ("Something went wrong", "It's not your fault. Please try again later."),
+            _ => return spatter.ErrorPage.render(status),
+        }
+        Views.layout(title, html"", "", Views.error(text))
+    }
+}

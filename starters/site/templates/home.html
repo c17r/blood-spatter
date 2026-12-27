@@ -1,0 +1,3 @@
+<!-- () needs { spatter.User } -->
+<p>A list of things to do, for you alone.</p>
+<p>${if spatter.User.signed_in() { html"<a class='button' href='/todos'>Open your todos</a>" } else { html"<a class='button' href='/account/register'>Get started</a>" }}</p>

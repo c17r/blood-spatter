@@ -237,7 +237,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 | Background jobs | Stored in the database, retried, and on a schedule. They run inside the app, and can run twice after a crash. [Details](#background-jobs) |
 | Response caching | Per endpoint, in memory, never for signed-in callers. [Details](#response-caching) |
 | Several requests at a time | One slow handler no longer holds up everyone |
-| Site starter | `spatter new my-site --site`: pages, forms and accounts |
+| Site starter | `spatter new my-site --site`: pages, forms and accounts. [Details](#site-starter) |
 
 **Order of work**
 
@@ -246,7 +246,7 @@ Uses Blood's `html` package, which is new in 0.0.23.
 8. Forms, CSRF protection, sessions (**done**)
 9. Background jobs (**done** early, because they don't need the new release), uploads (**done**)
 10. Live updates, response caching (**done**)
-11. Site starter and guides
+11. Site starter and guides (**done**)
 
 ### Background jobs
 
@@ -282,7 +282,7 @@ Emails.Queue.in_tx(tx.id()).welcome(user.name)?
 | Tests | Jobs wait until the test calls `spatter.Jobs.run_all()` |
 | Finished jobs | Deleted at once. `@spatter.keep(days: 7)`, on a job or a whole service, keeps them for `spatter.Jobs.finished()`. Failed ones stay until removed. **Kept jobs include their arguments**, which may be personal data |
 
-An app without jobs gets no table, no threads and no database dependency. The starters stay as they are, and a guide covers jobs.
+An app without jobs gets no table, no threads and no database dependency. No starter has jobs, and a guide covers them.
 
 Not included: priorities, named queues, chains of jobs, a dashboard, and a separate program that runs jobs.
 
@@ -397,6 +397,22 @@ spatter.Cache.clear("products")
 | Browsers | Ask every time, and get a short `304` when nothing changed, so `clear` works at once |
 | Several copies of the app | Each has a cache of its own, and `clear` only reaches one. A restart empties it |
 
+### Site starter
+
+`spatter new my-site --site` makes the todo list of `--auth` as a website.
+
+| Topic | What it does |
+|---|---|
+| Pages | Home, register, sign in, your todos, and your account. Error pages look like the rest |
+| Accounts | A name and a password, as with `--auth`. There are no e-mail addresses, so a forgotten password can't be reset, and the README says so |
+| Changing a password | Signs out the other devices. This uses `spatter.sql.SignIns`, which costs a query per signed-in request |
+| HTML | In `templates/` |
+| Styles | One short `public/site.css` without a framework, for light and dark mode and for phones |
+| JavaScript | None |
+| `--site --auth` | The same as `--site`. There is no site without accounts |
+
+Not included: an API, uploads, jobs, live updates and caching. The README links to their guides.
+
 ### Not in version 2
 
 Sign-in with Google, Microsoft and GitHub, sending e-mail, translations and an admin panel.
@@ -436,7 +452,7 @@ Not planned: a Blazor-style UI.
 6. **Sign-ins are self-contained**, for 14 days in a cookie or 1 hour in a token. Nothing is stored on the server, so one can't be ended early except by changing `app.secret`, or with `spatter.sql.SignIns`.
 7. **The docs page is spatter's own**, at `/docs`. It is part of the app and loads nothing from other sites. Swagger UI is more complete, but large.
 8. **Docs are on in development only.** `docs.enabled = true` turns them on elsewhere, for anyone. `@spatter.docs(hidden: true)` leaves out an endpoint.
-9. **Two starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. PostgreSQL is explained in a guide.
+9. **Three starters, no questions.** `spatter new` makes a todo API with SQLite. `--auth` adds accounts, as code that belongs to the app. `--site` makes a website with accounts. PostgreSQL is explained in a guide.
 10. **`spatter dev` keeps the last working version running** when a build fails. Changes to settings only restart the app, without a build. Pages in the browser refresh themselves.
 11. **New apps get spatter from GitHub by version tag**, and the command is built from the same repository. Ready-made downloads come later.
 12. **Templates are compiled**, not read when the app starts, so that a mistake in one stops the build. They use the syntax Blood has for HTML instead of one of their own. The price is a generated file, `views.blood`, that belongs in git.
@@ -449,6 +465,11 @@ On Blood 0.0.25, on Linux (Ubuntu, x86-64) only:
 
 - live updates on a running server, with `curl` and with the script in Chrome 159: messages, 21 at once, a hidden tab, going back, a restart, and a proxy that answers `502` meanwhile. The end after 30 minutes was only tested with the clock moved forward
 - response caching on a running server: six requests at once, `304` and clearing
+- the site starter in Chrome 159 with JavaScript turned off: every page and form, two browsers at once, light and dark mode, and the width of a phone
+- `spatter new` with `--site`, `--auth` and neither, but with the packages from a local copy, because there is no release yet
+- the steps of the guides to getting started, sites, pages, forms, background jobs, live updates and caching. The one to sites with `spatter dev`
+- the `Dockerfile` with a new site, with the packages from a local copy: signing in, public files, stopping, and data that outlives the container
+- moving a new API and a new site to PostgreSQL 18 with the guide to databases
 
 On Blood 0.0.24, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 

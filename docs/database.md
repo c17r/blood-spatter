@@ -129,7 +129,7 @@ SQLite is enough for one server. If you run several, or other programs use the d
    | `done INTEGER NOT NULL DEFAULT 0` | `done BOOLEAN NOT NULL DEFAULT false` |
    | `name TEXT NOT NULL COLLATE NOCASE UNIQUE` | `name TEXT NOT NULL UNIQUE` |
 
-   Apps with accounts treat `Ada` and `ada` as the same name. In PostgreSQL that takes another migration, `CREATE UNIQUE INDEX users_by_lower_name ON users(lower(name))`, and `WHERE lower(name) = lower(${sign_in.name})` in `login`.
+   Apps with accounts treat `Ada` and `ada` as the same name. In PostgreSQL that takes another migration, `CREATE UNIQUE INDEX users_by_lower_name ON users(lower(name))`, and `WHERE lower(name) = lower(..)` in the query that looks for an account: in `login` in `users.blood`, or in `check` in `accounts.blood` for a site.
 
 4. Tests need a PostgreSQL database too, which must not be the one with your data. Empty the tables at the start of each test. Tests that share a database can get in each other's way, so give each file of tests its own:
 

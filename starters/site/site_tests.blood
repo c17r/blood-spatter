@@ -1,0 +1,126 @@
+/// Each test runs the whole site in memory, with a database of its own. `spatter.Auth.Test` signs
+/// people in without a secret, and whoever signs in stays signed in until they sign out.
+namespace starter_site
+
+priv bundle TestSite = {
+    spatter.sql.SignIns, Accounts.Database, Todos.Database,
+    AccountPages.Real, TodoPages.Real, Site.Real, Site.Http.App,
+    spatter.PublicFiles, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults, Site.Errors
+}
+
+priv const ADA: str = "name=ada&password=correct+horse"
+
+priv fn text_of(page: http.Response) -> str { std.bytes.to_str(page.body.as_bytes()) ?? "" }
+
+/// Opens a page. Its status comes first in the text, as in `200 <!DOCTYPE html>..`.
+priv fn open(path: str) -> str needs { http.App } {
+    let page = http.call(.Get, path)
+    "${page.status} ${text_of(page)}"
+}
+
+/// Sends a form, with its fields as in `title=Buy+milk`.
+priv fn send(path: str, fields: str) -> http.Response needs { http.App } { http.call(.Post, path, "", fields) }
+
+test "an account can be made, left and entered again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert open("/").contains("Register")
+        assert send("/account/register", ADA).status == 303
+        assert open("/account").contains("signed in as <strong>ada</strong>")
+
+        assert send("/account/sign-out", "").status == 303
+        assert open("/account").starts_with("401")
+
+        let wrong = send("/account/sign-in", "name=ada&password=wrong+horse")
+        assert wrong.status == 422 && text_of(wrong).contains("The name or the password is wrong")
+        assert !text_of(wrong).contains("wrong horse")
+        assert send("/account/sign-in", "name=bob&password=correct+horse").status == 422
+        assert send("/account/sign-in", ADA).status == 303
+        assert open("/account").starts_with("200")
+    }
+}
+
+test "a name can be taken once, and a password can't be short" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        assert text_of(send("/account/register", "name=Ada&password=correct+horse")).contains("That name is taken")
+        assert text_of(send("/account/register", "name=bob&password=short")).contains("This must be 8 to 200 characters")
+    }
+}
+
+test "a new password needs the old one, and replaces it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        let wrong = send("/account/password", "current_password=wrong+horse&new_password=battery+staple")
+        assert wrong.status == 422 && text_of(wrong).contains("That is not your password")
+        assert send("/account/password", "current_password=correct+horse&new_password=battery+staple").status == 303
+
+        assert send("/account/sign-out", "").status == 303
+        assert send("/account/sign-in", ADA).status == 422
+        assert send("/account/sign-in", "name=ada&password=battery+staple").status == 303
+    }
+}
+
+test "todos can be added, changed and removed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        let empty = send("/todos", "title=")
+        assert empty.status == 422 && text_of(empty).contains("This is required")
+
+        assert send("/todos", "title=Buy+%3Cmilk%3E").status == 303
+        assert open("/todos").contains("Buy &lt;milk&gt;")
+        assert open("/todos/1").contains("value=\"Buy &lt;milk&gt;\"")
+        assert send("/todos/1", "title=Buy+oat+milk&done=true").status == 303
+        assert open("/todos").contains("<s>Buy oat milk</s>")
+        assert send("/todos/1/remove", "").status == 303
+        assert open("/todos").contains("Nothing to do yet")
+        assert open("/todos/1").starts_with("404")
+    }
+}
+
+test "everyone has todos of their own" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert open("/todos").starts_with("401")
+        assert send("/todos", "title=milk").status == 401
+
+        assert send("/account/register", ADA).status == 303
+        assert send("/todos", "title=milk").status == 303
+
+        spatter.Auth.sign_in("bob", [])
+        assert !open("/todos").contains("milk")
+        assert open("/todos/1").starts_with("404")
+        assert send("/todos/1", "title=mine+now").status == 404
+        assert send("/todos/1/remove", "").status == 404
+
+        spatter.Auth.sign_in("ada", [])
+        assert open("/todos").contains("milk")
+    }
+}
+
+/// Signs in from another browser, and gives its cookie.
+priv fn sign_in_elsewhere() -> str needs { http.App } {
+    let cookie = send("/account/sign-in", ADA).header("Set-Cookie") ?? ""
+    "Cookie: ${cookie.split(";")[0]}\r\n"
+}
+
+test "a new password signs out the other devices, and the button signs out all" {
+    // With real cookies, so that there can be several devices.
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
+        spatter.sql.SignIns, Accounts.Database, Todos.Database, AccountPages.Real, TodoPages.Real, Site.Real, Site.Http.App,
+        spatter.PublicFiles, spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults, Site.Errors
+    } {
+        spatter.AppState.configure(spatter.AppOptions { secret: "a secret for tests, at least 32 long" })
+        assert send("/account/register", ADA).status == 303
+        let laptop = sign_in_elsewhere()
+        let phone = sign_in_elsewhere()
+        assert http.call(.Get, "/todos", phone, "").status == 200
+
+        assert http.call(.Post, "/account/password", laptop, "current_password=correct+horse&new_password=correct+horse").status == 303
+        assert http.call(.Get, "/todos", phone, "").status == 401
+
+        let tablet = sign_in_elsewhere()
+        phone = sign_in_elsewhere()
+        assert http.call(.Post, "/account/sign-out-everywhere", tablet, "").status == 303
+        assert http.call(.Get, "/todos", phone, "").status == 401
+    }
+}

@@ -1,0 +1,9 @@
+<!-- (form: spatter.Form<SignIn>) needs { spatter.Csrf } -->
+<form method="post" action="/account/sign-in">
+  ${spatter.csrf_token()}
+  ${if form.error("") == "" { html"" } else { html"<p class='error'>${form.error("")}</p>" }}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  <button>Sign in</button>
+</form>
+<p>No account yet? <a href="/account/register">Register</a></p>

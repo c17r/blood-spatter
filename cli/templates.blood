@@ -615,3 +615,983 @@ test "everyone has todos of their own" {
 "## },
     ]
 }
+
+priv fn site_files() -> Vec<File> {
+    [
+        File { path: "README.md", text: r##"# starter_site
+
+A website with accounts in [Blood](https://blood-lang.org), built with [spatter](https://github.com/c17r/blood-spatter). Everyone who registers has a list of things to do.
+
+```sh
+spatter dev     # run it, and restart it whenever you save a file
+blood test      # run the tests
+```
+
+Then open http://127.0.0.1:8080. While `spatter dev` runs, the browser shows every change by itself.
+
+| File | What is in it |
+|---|---|
+| `main.blood` | Settings and startup |
+| `site.blood` | The home page, which pages are where, and the error pages |
+| `todo_pages.blood` | The pages with todos |
+| `todos.blood` | The todos, and their queries |
+| `account_pages.blood` | Registering, signing in and out, and changing a password |
+| `accounts.blood` | Accounts, and their queries |
+| `passwords.blood` | How passwords are stored |
+| `database.blood` | The tables |
+| `templates/` | The HTML. `templates/layout.html` is around every page |
+| `views.blood` | Made from `templates/`. Keep it in git, but don't change it |
+| `public/` | Files that everyone can read, such as the styles in `site.css` |
+| `site_tests.blood` | The tests |
+| `app.toml` | Settings |
+| `.env` | The secret that signs cookies. Git ignores it |
+
+The site doesn't start without `APP__SECRET`. If you don't have a `.env`, for example after cloning, make one:
+
+```sh
+echo "APP__SECRET=$(openssl rand -hex 32)" > .env
+```
+
+> [!WARNING]
+> Sign-in uses Blood's own cryptography, which is unaudited. Blood says not to use it in production.
+
+People sign in with a name and a password. The site has no e-mail addresses, so there is no "forgot password": **someone who forgets it can't get back into their account**.
+
+## With Docker
+
+```sh
+docker build -t starter_site .
+docker run -p 8080:8080 -v starter_site_data:/data --env-file .env starter_site
+```
+
+Outside development, browsers only get the sign-in cookie over HTTPS, so put a proxy in front.
+
+## What next
+
+- [Build a site](https://github.com/c17r/blood-spatter/blob/dev/docs/site.md) adds a page, a field and a test to this site.
+- [Pages](https://github.com/c17r/blood-spatter/blob/dev/docs/pages.md) also shows how to offer an API next to the pages.
+- [Forms and sessions](https://github.com/c17r/blood-spatter/blob/dev/docs/forms.md) covers more kinds of fields, and files that people send.
+- [Background jobs](https://github.com/c17r/blood-spatter/blob/dev/docs/jobs.md), [live updates](https://github.com/c17r/blood-spatter/blob/dev/docs/live.md) and [response caching](https://github.com/c17r/blood-spatter/blob/dev/docs/caching.md)
+- [Running in production](https://github.com/c17r/blood-spatter/blob/dev/docs/production.md)
+"## },
+        File { path: "app.toml", text: r##"# Settings for every environment. Put what differs in development in app.development.toml.
+# Environment variables win over both: SERVER__PORT=9000 sets server.port.
+# Never put secrets here. They belong in .env, which git ignores, or in the environment.
+
+[server]
+port = 8080
+
+[database]
+path = "starter_app.db"
+
+[auth]
+# Where people go from a page they have to sign in for.
+sign_in_page = "/account/sign-in"
+"## },
+        File { path: "main.blood", text: r##"/// Settings and startup.
+namespace starter_site
+
+/// The app's own settings. They come from `app.toml` and the environment, like spatter's.
+@derive(config.Config)
+pub struct Settings {
+    /// Where the database file is.
+    @config.Config(key: "database.path")
+    pub database: str = "starter_site.db",
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, config.Error, sql.Error } {
+    provide { std.sys.Host } {
+        let settings = spatter.load<Settings>()?
+        // The last layer listed sees a request first.
+        provide {
+            spatter.Host, sql.sqlite.Open(settings.database, readers: 4), spatter.sql.SignIns,
+            Accounts.Database, Todos.Database,
+            AccountPages.Real, TodoPages.Real, Site.Real, Site.Http.App,
+            spatter.PublicFiles, spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults, Site.Errors
+        } {
+            sql.migrate(migrations())?
+            spatter.run()?
+        }
+    }
+}
+"## },
+        File { path: "database.blood", text: r##"/// The database: its tables, and what happens when it fails.
+namespace starter_site
+
+/// Every change to the tables, oldest first. The app applies new ones when it starts.
+/// Add to the end, and never edit one that has run somewhere.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "create_users", up: "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, password TEXT NOT NULL)" },
+        sql.Migration { version: 2, name: "create_todos", up: "CREATE TABLE todos(id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(name), title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)" },
+        sql.Migration { version: 3, name: "index_todos", up: "CREATE INDEX todos_by_owner ON todos(owner)" },
+    ]
+}
+
+/// The database failed. Callers get a plain `500`.
+@derive(Copy)
+pub struct DatabaseFailed {}
+
+impl http.Status for DatabaseFailed { fn status(e: Self) -> u16 { 500 } }
+
+/// Logs what went wrong, which is not for callers to see.
+pub fn database_failed(error: sql.Error) -> DatabaseFailed needs { std.Log } {
+    std.Log.log(.Error, "starter_site", "the database failed: $error")
+    DatabaseFailed {}
+}
+"## },
+        File { path: "site.blood", text: r##"/// The home page, which pages are where, and what all of them have around them.
+namespace starter_site
+
+@derive(spatter.Pages)
+pub service Site {
+    @http.get(path: "/")
+    fn home() -> html.Html
+
+    @http.mount(path: "/todos")
+    fn todos(mut r: http.At<TodoPages.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/account")
+    fn account(mut r: http.At<AccountPages.Http.Routes>) -> http.Response
+}
+
+pub layer Site.Real: Site needs { AccountPages, TodoPages, spatter.Assets, spatter.Csrf, spatter.Limits, spatter.Message, spatter.User } {
+    fn home() -> html.Html { layout("starter_site", Views.home()) }
+    fn todos(mut r: http.At<TodoPages.Http.Routes>) -> http.Response { TodoPages.Http.handle(mut r) }
+    fn account(mut r: http.At<AccountPages.Http.Routes>) -> http.Response { AccountPages.Http.handle(mut r) }
+}
+
+/// What every page has around it: the menu, and the message the page before left.
+pub fn layout(title: str, body: html.Html) -> html.Html needs { spatter.Assets, spatter.Csrf, spatter.Message, spatter.User } {
+    let message = spatter.Message.take() ?? ""
+    Views.layout(title, Views.menu(), message, body)
+}
+
+/// What people see when something goes wrong. The menu isn't there, because an error can happen
+/// before the app knows who is asking. The rarest errors get the plain page that spatter has.
+pub layer Site.Errors: spatter.ErrorPage needs { spatter.Assets, spatter.ErrorPage } {
+    fn render(status: u16) -> html.Html {
+        let (title, text) = match status {
+            400 | 422 => ("That didn't work", "The site didn't understand this request."),
+            403 => ("Not allowed", "If you sent a form, go back, reload the page and try again."),
+            404 => ("Page not found", "There is nothing at this address."),
+            429 => ("Too many tries", "Please wait a minute and try again."),
+            500 | 503 => ("Something went wrong", "It's not your fault. Please try again later."),
+            _ => return spatter.ErrorPage.render(status),
+        }
+        Views.layout(title, html"", "", Views.error(text))
+    }
+}
+"## },
+        File { path: "todos.blood", text: r##"/// Things to do, and their queries. Everyone has their own.
+namespace starter_site
+
+/// A form with a longer or empty title comes back with an error at that field.
+pub type Title = str where self.len() > 0 && self.len() <= 80
+
+@derive(sql.Row, Eq, Show)
+pub struct Todo { pub id: u64, pub title: str, pub done: bool }
+
+@derive(std.Json, spatter.FormFields)
+pub struct NewTodo { pub title: Title }
+
+@derive(std.Json, spatter.FormFields)
+pub struct TodoChange { pub title: Title, pub done: bool }
+
+/// The todos of whoever is signed in.
+pub service Todos {
+    /// Oldest first.
+    fn all() -> Vec<Todo> fails { DatabaseFailed }
+    fn get(id: u64) -> Todo fails { std.NotFound, DatabaseFailed }
+    fn add(todo: NewTodo) -> () fails { DatabaseFailed }
+    fn change(id: u64, change: TodoChange) -> () fails { std.NotFound, DatabaseFailed }
+    fn remove(id: u64) -> () fails { std.NotFound, DatabaseFailed }
+}
+
+/// Values in `sql".."` are sent apart from the text, so nothing a visitor sends can become SQL.
+/// Every query names the owner, so that nobody gets at the todos of someone else.
+pub layer Todos.Database: Todos needs { sql.Db, std.Log, spatter.User } {
+    fn all() -> Vec<Todo> fails { DatabaseFailed } {
+        sql"SELECT id, title, done FROM todos WHERE owner = ${spatter.User.name()} ORDER BY id".query_as<Todo>() catch { e => fail database_failed(e) }
+    }
+
+    fn get(id: u64) -> Todo fails { std.NotFound, DatabaseFailed } {
+        let found = sql"SELECT id, title, done FROM todos WHERE id = $id AND owner = ${spatter.User.name()}".query_opt<Todo>() catch { e => fail database_failed(e) }
+        found ?? fail std.NotFound {}
+    }
+
+    fn add(todo: NewTodo) -> () fails { DatabaseFailed } {
+        let title: str = todo.title.clone()
+        let _ = sql"INSERT INTO todos(owner, title) VALUES(${spatter.User.name()}, $title)".exec() catch { e => fail database_failed(e) }
+    }
+
+    fn change(id: u64, change: TodoChange) -> () fails { std.NotFound, DatabaseFailed } {
+        let title: str = change.title.clone()
+        let changed = sql"UPDATE todos SET title = $title, done = ${change.done} WHERE id = $id AND owner = ${spatter.User.name()}".exec() catch { e => fail database_failed(e) }
+        if changed == 0 { fail std.NotFound {} }
+    }
+
+    fn remove(id: u64) -> () fails { std.NotFound, DatabaseFailed } {
+        let removed = sql"DELETE FROM todos WHERE id = $id AND owner = ${spatter.User.name()}".exec() catch { e => fail database_failed(e) }
+        if removed == 0 { fail std.NotFound {} }
+    }
+}
+"## },
+        File { path: "todo_pages.blood", text: r##"/// The pages with things to do. All of them are for people who are signed in.
+namespace starter_site
+
+@derive(spatter.Pages)
+@spatter.auth
+pub service TodoPages {
+    @http.get(path: "/")
+    fn list() -> html.Html fails { DatabaseFailed }
+
+    @http.post(path: "/")
+    @http.form(form)
+    fn add(form: spatter.Form<NewTodo>) -> http.Response fails { DatabaseFailed }
+
+    @http.get(path: "/{id}")
+    fn edit(id: u64) -> html.Html fails { std.NotFound, DatabaseFailed }
+
+    @http.post(path: "/{id}")
+    @http.form(form)
+    fn save(id: u64, form: spatter.Form<TodoChange>) -> http.Response fails { std.NotFound, DatabaseFailed }
+
+    @http.post(path: "/{id}/remove")
+    fn remove(id: u64) -> http.Response fails { std.NotFound, DatabaseFailed }
+}
+
+pub layer TodoPages.Real: TodoPages needs { Todos, spatter.Assets, spatter.Csrf, spatter.Message, spatter.User } {
+    fn list() -> html.Html fails { DatabaseFailed } {
+        layout("Your todos", Views.todos.list(Todos.all()?, spatter.Form.empty<NewTodo>()))
+    }
+
+    fn add(form: spatter.Form<NewTodo>) -> http.Response fails { DatabaseFailed } {
+        // An invalid form goes back with what was typed, and an error at every field that is wrong.
+        let .Some(todo) = form.value else { return spatter.page(layout("Your todos", Views.todos.list(Todos.all()?, form)), status: 422) }
+        Todos.add(todo)?
+        spatter.Message.set("Added!")
+        // Going to a page after every change keeps a reload from sending the form again.
+        spatter.redirect("/todos")
+    }
+
+    fn edit(id: u64) -> html.Html fails { std.NotFound, DatabaseFailed } {
+        let todo = Todos.get(id)?
+        layout("Change todo", Views.todos.edit(id, spatter.Form.of(TodoChange { title: Title(todo.title), done: todo.done })))
+    }
+
+    fn save(id: u64, form: spatter.Form<TodoChange>) -> http.Response fails { std.NotFound, DatabaseFailed } {
+        let .Some(change) = form.value else { return spatter.page(layout("Change todo", Views.todos.edit(id, form)), status: 422) }
+        Todos.change(id, change)?
+        spatter.Message.set("Saved!")
+        spatter.redirect("/todos")
+    }
+
+    fn remove(id: u64) -> http.Response fails { std.NotFound, DatabaseFailed } {
+        Todos.remove(id)?
+        spatter.Message.set("Removed!")
+        spatter.redirect("/todos")
+    }
+}
+"## },
+        File { path: "accounts.blood", text: r##"/// Accounts: names and passwords, and their queries.
+namespace starter_site
+
+pub type UserName = str where self.len() > 0 && self.len() <= 40
+/// The upper limit keeps anyone from making the server hash megabytes.
+pub type Password = str where self.len() >= 8 && self.len() <= 200
+
+/// Somebody else has the name already.
+@derive(Copy)
+pub struct NameTaken {}
+
+/// The name or the password is wrong. Which one is for us to know.
+@derive(Copy)
+pub struct WrongPassword {}
+
+pub service Accounts {
+    /// Makes an account.
+    fn create(name: UserName, password: Password) -> () fails { NameTaken, HashFailed, DatabaseFailed }
+    /// Checks a password. Gives the name as it was registered, because `Ada` can sign in as `ada`.
+    fn check(name: str, password: str) -> str fails { WrongPassword, HashFailed, DatabaseFailed }
+    fn set_password(name: str, password: Password) -> () fails { HashFailed, DatabaseFailed }
+}
+
+@derive(sql.Row)
+priv struct Account { pub name: str, pub password: str }
+
+pub layer Accounts.Database: Accounts needs { sql.Db, std.Log, std.sys.Random } {
+    fn create(name: UserName, password: Password) -> () fails { NameTaken, HashFailed, DatabaseFailed } {
+        let new_name: str = name.clone()
+        let hash = hash_password(password.clone())?
+        let _ = sql"INSERT INTO users(name, password) VALUES($new_name, $hash)".exec() catch {
+            sql.Error.UniqueViolation => fail NameTaken {},
+            e => fail database_failed(e),
+        }
+    }
+
+    fn check(name: str, password: str) -> str fails { WrongPassword, HashFailed, DatabaseFailed } {
+        if password.len() > 200 { fail WrongPassword {} }
+        let found = sql"SELECT name, password FROM users WHERE name = $name".query_opt<Account>() catch { e => fail database_failed(e) }
+        let .Some(account) = found else {
+            waste_time(password)?
+            fail WrongPassword {}
+        }
+        if !is_password(password, account.password)? { fail WrongPassword {} }
+        account.name.clone()
+    }
+
+    fn set_password(name: str, password: Password) -> () fails { HashFailed, DatabaseFailed } {
+        let hash = hash_password(password.clone())?
+        let _ = sql"UPDATE users SET password = $hash WHERE name = $name".exec() catch { e => fail database_failed(e) }
+    }
+}
+"## },
+        File { path: "account_pages.blood", text: r##"/// The pages for registering, signing in and out, and changing a password.
+namespace starter_site
+
+@derive(std.Json, spatter.FormFields)
+pub struct NewAccount { pub name: UserName, pub password: Password }
+
+/// Without rules, so that signing in says nothing about what a password looks like.
+@derive(std.Json, spatter.FormFields)
+pub struct SignIn { pub name: str, pub password: str }
+
+@derive(std.Json, spatter.FormFields)
+pub struct PasswordChange { pub current_password: str, pub new_password: Password }
+
+@derive(spatter.Pages)
+pub service AccountPages {
+    @http.get(path: "/")
+    @spatter.auth
+    fn show() -> html.Html
+
+    @http.get(path: "/register")
+    fn new_account() -> html.Html
+
+    @http.post(path: "/register")
+    @http.form(form)
+    @spatter.limit(per_minute: 10)
+    fn register(form: spatter.Form<NewAccount>) -> http.Response fails { HashFailed, DatabaseFailed }
+
+    @http.get(path: "/sign-in")
+    fn sign_in_page() -> html.Html
+
+    @http.post(path: "/sign-in")
+    @http.form(form)
+    @spatter.limit(per_minute: 10)
+    fn sign_in(form: spatter.Form<SignIn>) -> http.Response fails { HashFailed, DatabaseFailed }
+
+    @http.post(path: "/sign-out")
+    fn sign_out() -> http.Response
+
+    @http.post(path: "/password")
+    @http.form(form)
+    @spatter.auth
+    @spatter.limit(per_minute: 10)
+    fn change_password(form: spatter.Form<PasswordChange>) -> http.Response fails { HashFailed, DatabaseFailed, spatter.Auth.Error }
+
+    @http.post(path: "/sign-out-everywhere")
+    @spatter.auth
+    fn sign_out_everywhere() -> http.Response fails { spatter.Auth.Error }
+}
+
+pub layer AccountPages.Real: AccountPages
+    needs { Accounts, spatter.AppState, spatter.Assets, spatter.Auth.Cookies, spatter.Auth.SignIns, spatter.Csrf, spatter.Message, spatter.User }
+{
+    fn show() -> html.Html { layout("Your account", Views.account.show(spatter.User.name(), spatter.Form.empty<PasswordChange>())) }
+
+    fn new_account() -> html.Html { layout("Register", Views.account.register(spatter.Form.empty<NewAccount>())) }
+
+    fn register(form: spatter.Form<NewAccount>) -> http.Response fails { HashFailed, DatabaseFailed } {
+        let .Some(new) = form.value else { return spatter.page(layout("Register", Views.account.register(form)), status: 422) }
+        Accounts.create(new.name, new.password) catch {
+            NameTaken {} => {
+                let again = form.with_error("name", "That name is taken")
+                return spatter.page(layout("Register", Views.account.register(again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        spatter.Auth.sign_in(new.name, [])
+        spatter.Message.set("Welcome!")
+        spatter.redirect_back("/todos")
+    }
+
+    fn sign_in_page() -> html.Html { layout("Sign in", Views.account.sign_in(spatter.Form.empty<SignIn>())) }
+
+    fn sign_in(form: spatter.Form<SignIn>) -> http.Response fails { HashFailed, DatabaseFailed } {
+        let .Some(who) = form.value else { return spatter.page(layout("Sign in", Views.account.sign_in(form)), status: 422) }
+        let name = Accounts.check(who.name, who.password) catch {
+            WrongPassword {} => {
+                let again = form.with_error("", "The name or the password is wrong")
+                return spatter.page(layout("Sign in", Views.account.sign_in(again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        spatter.Auth.sign_in(name, [])
+        // To the page that asked for it, if there was one.
+        spatter.redirect_back("/todos")
+    }
+
+    fn sign_out() -> http.Response {
+        spatter.Auth.sign_out()
+        spatter.redirect("/")
+    }
+
+    fn change_password(form: spatter.Form<PasswordChange>) -> http.Response fails { HashFailed, DatabaseFailed, spatter.Auth.Error } {
+        let name = spatter.User.name()
+        let .Some(change) = form.value else { return spatter.page(layout("Your account", Views.account.show(name, form)), status: 422) }
+        let _ = Accounts.check(name, change.current_password) catch {
+            WrongPassword {} => {
+                let again = form.with_error("current_password", "That is not your password")
+                return spatter.page(layout("Your account", Views.account.show(name, again)), status: 422)
+            },
+            HashFailed {} => fail HashFailed {},
+            DatabaseFailed {} => fail DatabaseFailed {},
+        }
+        Accounts.set_password(name, change.new_password)?
+        // Whoever knew the old password is out. This browser gets a new sign-in.
+        let _ = spatter.Auth.sign_out_everywhere(name)?
+        spatter.Auth.sign_in(name, [])
+        spatter.Message.set("Your password was changed, and your other devices were signed out.")
+        spatter.redirect("/account")
+    }
+
+    fn sign_out_everywhere() -> http.Response fails { spatter.Auth.Error } {
+        let _ = spatter.Auth.sign_out_everywhere(spatter.User.name())?
+        spatter.Auth.sign_out()
+        spatter.Message.set("You were signed out on all devices.")
+        spatter.redirect("/")
+    }
+}
+"## },
+        File { path: "passwords.blood", text: r##"/// Turns passwords into something safe to store. Only the result goes into the database, and it
+/// can't be turned back.
+namespace starter_site
+
+/// The system couldn't provide random bytes, or scrypt refused its settings.
+@derive(Copy)
+pub struct HashFailed {}
+
+impl http.Status for HashFailed { fn status(e: Self) -> u16 { 500 } }
+
+priv fn scrypt(password: str, salt: [u8]) -> str fails { HashFailed } {
+    let hash = std.crypto.scrypt(std.bytes.of_str(password), salt, std.crypto.ScryptParams.owasp(), 32) catch { _ => fail HashFailed {} }
+    std.enc.hex_str(hash)
+}
+
+/// The text to store for `password`: a random salt and the hash, so that equal passwords look
+/// different.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { HashFailed } {
+    let salt = std.sys.Random.bytes(16) catch { _ => fail HashFailed {} }
+    "${std.enc.hex_str(salt)}:${scrypt(password, salt)?}"
+}
+
+/// Whether `password` is the one `stored` was made from.
+pub fn is_password(password: str, stored: str) -> bool fails { HashFailed } {
+    let parts = stored.split(":")
+    if parts.len() != 2 { return false }
+    let salt = std.enc.hex_decode_vec(parts[0]) catch { std.Malformed { .. } => return false }
+    std.crypto.ct_eq(std.bytes.of_str(scrypt(password, salt)?), std.bytes.of_str(parts[1]))
+}
+
+/// Takes as long as [[is_password]], for a name nobody has. Otherwise the time an answer takes
+/// would tell who has an account.
+pub fn waste_time(password: str) fails { HashFailed } {
+    let _ = scrypt(password, std.bytes.of_str("no such account!"))?
+}
+"## },
+        File { path: "views.blood", text: r##"/// Made from the files in `templates` by `spatter templates`. Changes here get lost.
+namespace starter_site
+
+// templates/account/register.html
+fn Views.account.register(form: spatter.Form<NewAccount>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/account/register">
+  ${spatter.csrf_token()}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Register</button>
+</form>
+<p>Do you have an account? <a href="/account/sign-in">Sign in</a></p>
+"""
+}
+
+// templates/account/show.html
+fn Views.account.show(name: str, form: spatter.Form<PasswordChange>) -> html.Html needs { spatter.Csrf } {
+html"""
+<p>You are signed in as <strong>$name</strong>.</p>
+<h2>Change your password</h2>
+<form method="post" action="/account/password">
+  <!-- For password managers, which ask whose password it is. -->
+  <input value="$name" autocomplete="username" hidden>
+  ${spatter.csrf_token()}
+  ${form.field("current_password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  ${form.field("new_password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Change password</button>
+</form>
+<p>This signs you out on your other devices.</p>
+<h2>Sign out on all devices</h2>
+<p>Use this if you forgot to sign out somewhere. It includes this device.</p>
+<form method="post" action="/account/sign-out-everywhere">
+  ${spatter.csrf_token()}
+  <button>Sign out everywhere</button>
+</form>
+"""
+}
+
+// templates/account/sign_in.html
+fn Views.account.sign_in(form: spatter.Form<SignIn>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/account/sign-in">
+  ${spatter.csrf_token()}
+  ${if form.error("") == "" { html"" } else { html"<p class='error'>${form.error("")}</p>" }}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  <button>Sign in</button>
+</form>
+<p>No account yet? <a href="/account/register">Register</a></p>
+"""
+}
+
+// templates/error.html
+fn Views.error(text: str) -> html.Html {
+html"""
+<p>$text</p>
+<p><a href="/">Back to the start</a></p>
+"""
+}
+
+// templates/home.html
+fn Views.home() -> html.Html needs { spatter.User } {
+html"""
+<p>A list of things to do, for you alone.</p>
+<p>${if spatter.User.signed_in() { html"<a class='button' href='/todos'>Open your todos</a>" } else { html"<a class='button' href='/account/register'>Get started</a>" }}</p>
+"""
+}
+
+// templates/layout.html
+fn Views.layout(title: str, menu: html.Html, message: str, body: html.Html) -> html.Html needs { spatter.Assets } {
+html"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$title</title>
+  <link rel="icon" href="${spatter.asset("/icon.svg")}">
+  <link rel="stylesheet" href="${spatter.asset("/site.css")}">
+</head>
+<body>
+  <header>
+    <a class="name" href="/">starter_site</a>
+    $menu
+  </header>
+  <main>
+    ${if message == "" { html"" } else { html"<p class='message' role='status'>$message</p>" }}
+    <h1>$title</h1>
+    $body
+  </main>
+</body>
+</html>
+"""
+}
+
+// templates/menu.html
+fn Views.menu() -> html.Html needs { spatter.Csrf, spatter.User } {
+html"""
+<nav>
+  ${if spatter.User.signed_in() { Views.menu_member() } else { html"<a href='/account/sign-in'>Sign in</a> <a href='/account/register'>Register</a>" }}
+</nav>
+"""
+}
+
+// templates/menu_member.html
+fn Views.menu_member() -> html.Html needs { spatter.Csrf, spatter.User } {
+html"""
+<a href="/todos">Todos</a>
+<a href="/account">${spatter.User.name()}</a>
+<form method="post" action="/account/sign-out">
+  ${spatter.csrf_token()}
+  <button class="link">Sign out</button>
+</form>
+"""
+}
+
+// templates/todos/edit.html
+fn Views.todos.edit(id: u64, form: spatter.Form<TodoChange>) -> html.Html needs { spatter.Csrf } {
+html"""
+<form method="post" action="/todos/$id">
+  ${spatter.csrf_token()}
+  ${form.field("title")}
+  ${form.field("done")}
+  <button>Save</button>
+  <a href="/todos">Cancel</a>
+</form>
+<form method="post" action="/todos/$id/remove">
+  ${spatter.csrf_token()}
+  <button class="link">Remove this todo</button>
+</form>
+"""
+}
+
+// templates/todos/list.html
+fn Views.todos.list(todos: Vec<Todo>, form: spatter.Form<NewTodo>) -> html.Html needs { spatter.Csrf } {
+html"""
+${if todos.is_empty() { html"<p>Nothing to do yet.</p>" } else { html"<ul class='todos'>${[Views.todos.row(t) for t in todos]}</ul>" }}
+<form method="post" action="/todos">
+  ${spatter.csrf_token()}
+  ${form.field("title", label: "What do you have to do?")}
+  <button>Add</button>
+</form>
+"""
+}
+
+// templates/todos/row.html
+fn Views.todos.row(todo: Todo) -> html.Html {
+html"""
+<li><a href="/todos/${todo.id}">${if todo.done { html"<s>${todo.title}</s>" } else { html"${todo.title}" }}</a></li>
+"""
+}
+"## },
+        File { path: "site_tests.blood", text: r##"/// Each test runs the whole site in memory, with a database of its own. `spatter.Auth.Test` signs
+/// people in without a secret, and whoever signs in stays signed in until they sign out.
+namespace starter_site
+
+priv bundle TestSite = {
+    spatter.sql.SignIns, Accounts.Database, Todos.Database,
+    AccountPages.Real, TodoPages.Real, Site.Real, Site.Http.App,
+    spatter.PublicFiles, spatter.RateLimit, spatter.Auth.Test, spatter.Defaults, Site.Errors
+}
+
+priv const ADA: str = "name=ada&password=correct+horse"
+
+priv fn text_of(page: http.Response) -> str { std.bytes.to_str(page.body.as_bytes()) ?? "" }
+
+/// Opens a page. Its status comes first in the text, as in `200 <!DOCTYPE html>..`.
+priv fn open(path: str) -> str needs { http.App } {
+    let page = http.call(.Get, path)
+    "${page.status} ${text_of(page)}"
+}
+
+/// Sends a form, with its fields as in `title=Buy+milk`.
+priv fn send(path: str, fields: str) -> http.Response needs { http.App } { http.call(.Post, path, "", fields) }
+
+test "an account can be made, left and entered again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert open("/").contains("Register")
+        assert send("/account/register", ADA).status == 303
+        assert open("/account").contains("signed in as <strong>ada</strong>")
+
+        assert send("/account/sign-out", "").status == 303
+        assert open("/account").starts_with("401")
+
+        let wrong = send("/account/sign-in", "name=ada&password=wrong+horse")
+        assert wrong.status == 422 && text_of(wrong).contains("The name or the password is wrong")
+        assert !text_of(wrong).contains("wrong horse")
+        assert send("/account/sign-in", "name=bob&password=correct+horse").status == 422
+        assert send("/account/sign-in", ADA).status == 303
+        assert open("/account").starts_with("200")
+    }
+}
+
+test "a name can be taken once, and a password can't be short" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        assert text_of(send("/account/register", "name=Ada&password=correct+horse")).contains("That name is taken")
+        assert text_of(send("/account/register", "name=bob&password=short")).contains("This must be 8 to 200 characters")
+    }
+}
+
+test "a new password needs the old one, and replaces it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        let wrong = send("/account/password", "current_password=wrong+horse&new_password=battery+staple")
+        assert wrong.status == 422 && text_of(wrong).contains("That is not your password")
+        assert send("/account/password", "current_password=correct+horse&new_password=battery+staple").status == 303
+
+        assert send("/account/sign-out", "").status == 303
+        assert send("/account/sign-in", ADA).status == 422
+        assert send("/account/sign-in", "name=ada&password=battery+staple").status == 303
+    }
+}
+
+test "todos can be added, changed and removed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert send("/account/register", ADA).status == 303
+        let empty = send("/todos", "title=")
+        assert empty.status == 422 && text_of(empty).contains("This is required")
+
+        assert send("/todos", "title=Buy+%3Cmilk%3E").status == 303
+        assert open("/todos").contains("Buy &lt;milk&gt;")
+        assert open("/todos/1").contains("value=\"Buy &lt;milk&gt;\"")
+        assert send("/todos/1", "title=Buy+oat+milk&done=true").status == 303
+        assert open("/todos").contains("<s>Buy oat milk</s>")
+        assert send("/todos/1/remove", "").status == 303
+        assert open("/todos").contains("Nothing to do yet")
+        assert open("/todos/1").starts_with("404")
+    }
+}
+
+test "everyone has todos of their own" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()), TestSite } {
+        assert open("/todos").starts_with("401")
+        assert send("/todos", "title=milk").status == 401
+
+        assert send("/account/register", ADA).status == 303
+        assert send("/todos", "title=milk").status == 303
+
+        spatter.Auth.sign_in("bob", [])
+        assert !open("/todos").contains("milk")
+        assert open("/todos/1").starts_with("404")
+        assert send("/todos/1", "title=mine+now").status == 404
+        assert send("/todos/1/remove", "").status == 404
+
+        spatter.Auth.sign_in("ada", [])
+        assert open("/todos").contains("milk")
+    }
+}
+
+/// Signs in from another browser, and gives its cookie.
+priv fn sign_in_elsewhere() -> str needs { http.App } {
+    let cookie = send("/account/sign-in", ADA).header("Set-Cookie") ?? ""
+    "Cookie: ${cookie.split(";")[0]}\r\n"
+}
+
+test "a new password signs out the other devices, and the button signs out all" {
+    // With real cookies, so that there can be several devices.
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
+        spatter.sql.SignIns, Accounts.Database, Todos.Database, AccountPages.Real, TodoPages.Real, Site.Real, Site.Http.App,
+        spatter.PublicFiles, spatter.RateLimit, spatter.Auth.Cookie, spatter.Defaults, Site.Errors
+    } {
+        spatter.AppState.configure(spatter.AppOptions { secret: "a secret for tests, at least 32 long" })
+        assert send("/account/register", ADA).status == 303
+        let laptop = sign_in_elsewhere()
+        let phone = sign_in_elsewhere()
+        assert http.call(.Get, "/todos", phone, "").status == 200
+
+        assert http.call(.Post, "/account/password", laptop, "current_password=correct+horse&new_password=correct+horse").status == 303
+        assert http.call(.Get, "/todos", phone, "").status == 401
+
+        let tablet = sign_in_elsewhere()
+        phone = sign_in_elsewhere()
+        assert http.call(.Post, "/account/sign-out-everywhere", tablet, "").status == 303
+        assert http.call(.Get, "/todos", phone, "").status == 401
+    }
+}
+"## },
+        File { path: "public/icon.svg", text: r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1f5fbf"/><path d="M8 17l5 5 11-12" fill="none" stroke="#fff" stroke-width="4"/></svg>
+"## },
+        File { path: "public/site.css", text: r##"/* The look of the site. Everything here is yours to change or replace. */
+
+:root {
+  color-scheme: light dark;
+  --back: #ffffff;
+  --text: #1d2329;
+  --quiet: #5b6672;
+  --line: #d5dae0;
+  --accent: #1f5fbf;
+  --on-accent: #ffffff;
+  --good: #e6f4ea;
+  --bad: #b3261e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #15181c;
+    --text: #e6e9ec;
+    --quiet: #a0abb6;
+    --line: #3a424b;
+    --accent: #8ab4f8;
+    --on-accent: #10151b;
+    --good: #1d3525;
+    --bad: #ff8a80;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 0 1rem 3rem;
+  background: var(--back);
+  color: var(--text);
+  font: 1rem/1.6 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+a { color: var(--accent); }
+h1 { margin: 2rem 0 1rem; font-size: 1.75rem; line-height: 1.2; }
+h2 { margin: 2.5rem 0 0.5rem; font-size: 1.2rem; }
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+header .name { color: inherit; font-weight: 600; text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; }
+
+/* Forms. `form.field(..)` writes the classes `field` and `error`. */
+
+.field { margin: 1rem 0; }
+.field label { font-weight: 600; }
+
+input, select, textarea, button { font: inherit; }
+
+input:not([type="checkbox"]), select, textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--quiet);
+  border-radius: 0.4rem;
+  background: var(--back);
+  color: inherit;
+}
+
+[aria-invalid="true"] { border-color: var(--bad); }
+.error { margin: 0.25rem 0; color: var(--bad); }
+
+button, .button {
+  display: inline-block;
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* A button that looks like a link. */
+button.link { padding: 0; background: none; color: var(--accent); text-decoration: underline; }
+
+form + form { margin-top: 1.5rem; }
+
+.message { margin: 1.5rem 0 0; padding: 0.5rem 0.75rem; border-radius: 0.4rem; background: var(--good); }
+
+.todos { padding: 0; list-style: none; }
+.todos li { border-bottom: 1px solid var(--line); }
+.todos a { display: block; padding: 0.6rem 0; color: inherit; text-decoration: none; }
+.todos a:hover { text-decoration: underline; }
+.todos s { color: var(--quiet); }
+"## },
+        File { path: "templates/account/register.html", text: r##"<!-- (form: spatter.Form<NewAccount>) needs { spatter.Csrf } -->
+<form method="post" action="/account/register">
+  ${spatter.csrf_token()}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Register</button>
+</form>
+<p>Do you have an account? <a href="/account/sign-in">Sign in</a></p>
+"## },
+        File { path: "templates/account/show.html", text: r##"<!-- (name: str, form: spatter.Form<PasswordChange>) needs { spatter.Csrf } -->
+<p>You are signed in as <strong>$name</strong>.</p>
+<h2>Change your password</h2>
+<form method="post" action="/account/password">
+  <!-- For password managers, which ask whose password it is. -->
+  <input value="$name" autocomplete="username" hidden>
+  ${spatter.csrf_token()}
+  ${form.field("current_password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  ${form.field("new_password", attrs: html.Attrs.new().set("autocomplete", "new-password"))}
+  <button>Change password</button>
+</form>
+<p>This signs you out on your other devices.</p>
+<h2>Sign out on all devices</h2>
+<p>Use this if you forgot to sign out somewhere. It includes this device.</p>
+<form method="post" action="/account/sign-out-everywhere">
+  ${spatter.csrf_token()}
+  <button>Sign out everywhere</button>
+</form>
+"## },
+        File { path: "templates/account/sign_in.html", text: r##"<!-- (form: spatter.Form<SignIn>) needs { spatter.Csrf } -->
+<form method="post" action="/account/sign-in">
+  ${spatter.csrf_token()}
+  ${if form.error("") == "" { html"" } else { html"<p class='error'>${form.error("")}</p>" }}
+  ${form.field("name", attrs: html.Attrs.new().set("autocomplete", "username"))}
+  ${form.field("password", attrs: html.Attrs.new().set("autocomplete", "current-password"))}
+  <button>Sign in</button>
+</form>
+<p>No account yet? <a href="/account/register">Register</a></p>
+"## },
+        File { path: "templates/error.html", text: r##"<!-- (text: str) -->
+<p>$text</p>
+<p><a href="/">Back to the start</a></p>
+"## },
+        File { path: "templates/home.html", text: r##"<!-- () needs { spatter.User } -->
+<p>A list of things to do, for you alone.</p>
+<p>${if spatter.User.signed_in() { html"<a class='button' href='/todos'>Open your todos</a>" } else { html"<a class='button' href='/account/register'>Get started</a>" }}</p>
+"## },
+        File { path: "templates/layout.html", text: r##"<!-- (title: str, menu: html.Html, message: str, body: html.Html) needs { spatter.Assets } -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$title</title>
+  <link rel="icon" href="${spatter.asset("/icon.svg")}">
+  <link rel="stylesheet" href="${spatter.asset("/site.css")}">
+</head>
+<body>
+  <header>
+    <a class="name" href="/">starter_site</a>
+    $menu
+  </header>
+  <main>
+    ${if message == "" { html"" } else { html"<p class='message' role='status'>$message</p>" }}
+    <h1>$title</h1>
+    $body
+  </main>
+</body>
+</html>
+"## },
+        File { path: "templates/menu.html", text: r##"<!-- () needs { spatter.Csrf, spatter.User } -->
+<nav>
+  ${if spatter.User.signed_in() { Views.menu_member() } else { html"<a href='/account/sign-in'>Sign in</a> <a href='/account/register'>Register</a>" }}
+</nav>
+"## },
+        File { path: "templates/menu_member.html", text: r##"<!-- () needs { spatter.Csrf, spatter.User } -->
+<a href="/todos">Todos</a>
+<a href="/account">${spatter.User.name()}</a>
+<form method="post" action="/account/sign-out">
+  ${spatter.csrf_token()}
+  <button class="link">Sign out</button>
+</form>
+"## },
+        File { path: "templates/todos/edit.html", text: r##"<!-- (id: u64, form: spatter.Form<TodoChange>) needs { spatter.Csrf } -->
+<form method="post" action="/todos/$id">
+  ${spatter.csrf_token()}
+  ${form.field("title")}
+  ${form.field("done")}
+  <button>Save</button>
+  <a href="/todos">Cancel</a>
+</form>
+<form method="post" action="/todos/$id/remove">
+  ${spatter.csrf_token()}
+  <button class="link">Remove this todo</button>
+</form>
+"## },
+        File { path: "templates/todos/list.html", text: r##"<!-- (todos: Vec<Todo>, form: spatter.Form<NewTodo>) needs { spatter.Csrf } -->
+${if todos.is_empty() { html"<p>Nothing to do yet.</p>" } else { html"<ul class='todos'>${[Views.todos.row(t) for t in todos]}</ul>" }}
+<form method="post" action="/todos">
+  ${spatter.csrf_token()}
+  ${form.field("title", label: "What do you have to do?")}
+  <button>Add</button>
+</form>
+"## },
+        File { path: "templates/todos/row.html", text: r##"<!-- (todo: Todo) -->
+<li><a href="/todos/${todo.id}">${if todo.done { html"<s>${todo.title}</s>" } else { html"${todo.title}" }}</a></li>
+"## },
+    ]
+}

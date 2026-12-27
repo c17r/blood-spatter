@@ -7,6 +7,7 @@ Spatter is much smaller than Laravel. It does JSON APIs and [pages](pages.md), w
 | Laravel | Spatter |
 |---|---|
 | `laravel new my-shop` | `spatter new my-shop` |
+| A starter kit with Blade | `spatter new my-site --site`: see [Build a site](site.md) |
 | `composer run dev` | `spatter dev` |
 | `php artisan test` | `blood test` |
 | `php artisan route:list` | `/docs` in the browser |
@@ -151,6 +152,6 @@ impl http.Status for NameTaken { fn status(e: Self) -> u16 { 409 } }
 
 ### Accounts are code in your app
 
-`spatter new my-shop --auth` puts code for registering and signing in into your app, like a very small starter kit. It has no password reset or e-mail verification.
+`spatter new my-shop --auth` puts code for registering and signing in into your app. `spatter new my-site --site` adds pages for it, like a very small starter kit. There is no way to reset a forgotten password, and no e-mail verification.
 
-Sign-ins aren't stored anywhere, unlike Laravel's sessions and Sanctum tokens. To end someone's sign-ins early, like `logoutOtherDevices`, add [`spatter.sql.SignIns`](forms.md#end-sign-ins-early).
+Without `--site`, sign-ins aren't stored anywhere, unlike Laravel's sessions and Sanctum tokens. To end someone's sign-ins early, like `logoutOtherDevices`, add [`spatter.sql.SignIns`](forms.md#end-sign-ins-early).

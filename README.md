@@ -6,12 +6,14 @@ A web framework for [Blood](https://blood-lang.org), inspired by ASP.NET.
 > Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.25 on macOS and Linux.
 
 ```sh
-spatter new my-shop --auth    # a todo API with accounts, a database and tests
+spatter new my-site --site    # a website with accounts, a database and tests
+spatter new my-shop --auth    # or an API with the same
 cd my-shop
 spatter dev                   # runs it, and restarts it whenever you save a file
 ```
 
 - [Getting started](docs/getting-started.md): install spatter and build your first API
+- [Build a site](docs/site.md): start with a website that has pages, forms and accounts
 - [Coming from ASP.NET](docs/coming-from-aspnet.md): what you know, and what it is called here
 - [Coming from Laravel](docs/coming-from-laravel.md), in PHP, and [from Laravel Rust](docs/coming-from-laravel-rust.md)
 - [Database](docs/database.md): tables, queries, transactions and PostgreSQL
