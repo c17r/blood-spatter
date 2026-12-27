@@ -461,6 +461,12 @@ Not planned: a Blazor-style UI.
 
 On Blood 0.0.25, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and the starter with accounts on a running server. Blood's standard library and packages are the same as in 0.0.24. Only the compiler changed.
 
+On Blood 0.0.25, on macOS 15 (Apple silicon) and Linux (Ubuntu, x86-64), at commit `06c804b`:
+
+- installing the command from GitHub, all tests of the framework, the command, the example and the three starters, and `spatter new --rev` with `--site`, `--auth` and neither
+- a new site on a running server, with `curl`: accounts on two devices, a form from another site, a live message, caching, and uploads of 50 MB and over the limit
+- `spatter dev` through a change, a mistake, a fix and Ctrl-C
+
 On Blood 0.0.25, on Linux (Ubuntu, x86-64) only:
 
 - live updates on a running server, with `curl` and with the script in Chrome 159: messages, 21 at once, a hidden tab, going back, a restart, and a proxy that answers `502` meanwhile. The end after 30 minutes was only tested with the clock moved forward
@@ -480,7 +486,7 @@ On Blood 0.0.24, on macOS only:
 - `spatter new`, with and without accounts, and `spatter dev` through a mistake, a fix and Ctrl-C
 - forms, sessions and sign-in on a running server, through restarts and with 24 visitors at once
 
-On Blood 0.0.24, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and uploads on a running server: 300 MB in both directions with less than 5 MB of memory, one that took 73 seconds, a crash and a stop in the middle, and saving to another disk. They were sent with `curl`, not with a browser. The tests for uploads haven't run on macOS.
+On Blood 0.0.24, on Linux (Ubuntu, x86-64): all tests of the framework, the command, the example and both starters, and uploads on a running server: 300 MB in both directions with less than 5 MB of memory, one that took 73 seconds, a crash and a stop in the middle, and saving to another disk. They were sent with `curl`, not with a browser.
 
 On Blood 0.0.24, on Linux only: background jobs with PostgreSQL 18, through crashes, restarts and with up to six copies of the app.
 
