@@ -21,7 +21,7 @@ pub layer RequestLog: http.App needs { http.App, std.Log } {
     fn handle(mut req: http.Request) -> http.Response {
         let start = std.perf.now_ns()
         let parent: Option<std.log.SpanContext> = match req.header("traceparent") {
-            .Some(raw) => std.log.parse_traceparent(raw),
+            .Some(raw) => std.log.SpanContext.parse_traceparent(raw),
             .None => .None,
         }
         let method = http.method_name(req.method())

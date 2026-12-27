@@ -339,10 +339,10 @@ Not planned: a Blazor-style UI.
 - **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
 - **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The [production guide](production.md) shows how to run it under something that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
-- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.23. That release renamed `Todos.App` to `Todos.Http.App`, for example, and refuses projects made for an older Blood.
-- **Rules can't be used everywhere yet.** Blood 0.0.23 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
+- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.24. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
+- **Rules can't be used everywhere yet.** Blood 0.0.24 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
-- **Docs can't describe fields.** Blood 0.0.23 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
+- **Docs can't describe fields.** Blood 0.0.24 doesn't pass on the comments of the types an endpoint uses, only those of services and endpoints.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.
 - **Background jobs share the app's fate.** A bug in a job ends the whole app, and a job that is interrupted can run twice.
@@ -365,14 +365,23 @@ Not planned: a Blazor-style UI.
 
 ## What has been checked
 
-On Blood 0.0.23, on macOS (Apple silicon) and Linux (Debian 13, arm64):
+On Blood 0.0.24, on macOS (Apple silicon) and Linux (Debian 13, arm64):
 
 - all tests of the framework, the command, the example and both starters
-- `spatter new`, and `spatter dev` through a change, a mistake, a fix and Ctrl-C
-- the `Dockerfile` of a new app
-- pages, public files, also of 300 MB, and template files
+
+On Blood 0.0.24, on macOS only:
+
+- `spatter new`, with and without accounts, and `spatter dev` through a mistake, a fix and Ctrl-C
+- forms, sessions and sign-in on a running server, through restarts and with 24 visitors at once
+
+On Blood 0.0.24, on Linux only: background jobs with PostgreSQL 18, through crashes, restarts and with up to six copies of the app.
+
+On Blood 0.0.23 only:
+
+- the `Dockerfile` of a new app, and `spatter new` and `spatter dev` on Linux
+- pages, public files, also of 300 MB, and template files on a running server
 - on macOS, the steps of the guides to getting started, pages and background jobs
-- background jobs, with SQLite and PostgreSQL 18, through crashes, restarts and with up to four copies of the app
+- background jobs with SQLite, through crashes and restarts
 
 On Blood 0.0.22 only: data that outlives a container and, on macOS, the steps of the other guides, a new app moved to PostgreSQL 18 with and without accounts, and a backup of SQLite while the app runs.
 

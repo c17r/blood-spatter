@@ -7,7 +7,7 @@ This guide takes you from nothing to a tested API with a database.
 
 ## Install
 
-1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.23. On Linux it also needs Clang 16 or newer.
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.24. On Linux it also needs Clang 16 or newer.
 2. Build the `spatter` command:
 
 ```sh
