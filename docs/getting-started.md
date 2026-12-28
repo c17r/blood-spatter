@@ -7,17 +7,17 @@ This guide takes you from nothing to a tested API with a database. To make a web
 
 ## Install
 
-1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.25. On Linux it also needs Clang 16 or newer.
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.26. On Linux it also needs Clang 16 or newer.
 2. Build the `spatter` command:
 
 ```sh
-git clone --depth 1 --branch v0.1.1 https://github.com/c17r/blood-spatter
+git clone --depth 1 --branch v0.1.2 https://github.com/c17r/blood-spatter
 cd blood-spatter
 blood pkg fetch
 blood build spatter_cli.main -o ~/.blood/bin/spatter
 ```
 
-That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.1`. You can delete the `blood-spatter` folder.
+That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.2`. You can delete the `blood-spatter` folder.
 
 ## Create an app
 

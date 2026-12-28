@@ -9,7 +9,7 @@ This guide adds jobs to an app made with `spatter new`.
 Waiting jobs are kept in your database, so a restart doesn't lose them. In `package.blood`, add this under `deps`:
 
 ```blood
-Dep { name: "spatter.sql", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "v0.1.1", path: "spatter-sql" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+Dep { name: "spatter.sql", source: .Git { url: "https://github.com/c17r/blood-spatter", tag: "v0.1.2", path: "spatter-sql" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 Use the same `tag` or `rev` as for `spatter`, and run `blood pkg lock`.
