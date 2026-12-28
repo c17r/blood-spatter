@@ -62,7 +62,7 @@ priv fn rule_members(rule: str, numeric: bool) -> str {
         }
         if is_json_number(number) { out.push(",\"$word\":$number") } else { other = true }
     }
-    if other { out.push(",\"description\":\"Has a rule of its own.\"") }
+    if other { out.push(OWN_RULE) }
     out
 }
 
@@ -110,7 +110,7 @@ priv fn schema_of(s: std.meta.Schema, ty: std.meta.Ty, rule: str, mut found: Vec
                 return "{\"type\":\"object\",\"additionalProperties\":${schema_of(s, inner[1], "", mut found)}}"
             }
             let known = match info.shape {
-                .Refined { refined } => return schema_of(s, refined.base, if refined.rule == "" { "?" } else { refined.rule.clone() }, mut found),
+                .Refined { refined } => return with_about(schema_of(s, refined.base, if refined.rule == "" { "?" } else { refined.rule.clone() }, mut found), info.doc.trim()),
                 .Struct { .. } => true,
                 .Enum { .. } => choices_of(s, ty) != "",
                 _ => false,
@@ -136,15 +136,22 @@ priv fn ruled(mut b: std.meta.Builder, u: DocUses, schema: std.meta.Expr, refine
     call(mut b, u.ruled, [r.base], [schema, holds])
 }
 
-/// The schema of field `f`, with its message when it has one.
+/// What the docs say about field `f`: its comment, or else its message, or else the comment on the
+/// rule it has.
+priv fn about_field(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.meta.Refused } {
+    if f.doc.trim() != "" { return f.doc.trim().clone() }
+    let message = std.meta.attr_str(f.attrs, "message", "")?
+    if message != "" { return message }
+    // Not for other types: they are described once, where the schema refers to.
+    if f.refined is .None { return "" }
+    let std.meta.TyNode.Named { def, .. } = s.types[f.ty.id] else { return "" }
+    std.meta.def_info(s, def).doc.trim().clone()
+}
+
+/// The schema of field `f`, with what there is to say about it.
 priv fn field_schema(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, f: std.meta.Field, ty: std.meta.Ty, mut found: Vec<NamedType>) -> std.meta.Expr fails { std.meta.Refused } {
     let schema = match f.refined { .Some(r) => schema_of(s, r.base, r.rule, mut found), .None => schema_of(s, ty, "", mut found) }
-    let message = std.meta.attr_str(f.attrs, "message", "")?
-    if message != "" && schema != "{}" {
-        let plain = schema.replace(",\"description\":\"Has a rule of its own.\"", "")
-        schema = "${plain[0..plain.len() - 1]},\"description\":${json_text(message)}}"
-    }
-    let text = std.meta.str_lit(mut b, schema)
+    let text = std.meta.str_lit(mut b, with_about(schema, about_field(s, f)?))
     ruled(mut b, u, text, f.refined)
 }
 
@@ -189,7 +196,9 @@ priv fn text_schema(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, ty:
     let names = choices_of(s, ty)
     if names != "" {
         let names_e = std.meta.str_lit(mut b, names)
-        return call(mut b, u.choices, [ty], [names_e])
+        let about = if s.types[ty.id] is .Named { def, .. } { std.meta.def_info(s, def).doc.trim().clone() } else { "" }
+        let about_e = std.meta.str_lit(mut b, about)
+        return call(mut b, u.choices, [ty], [names_e, about_e])
     }
     let found: Vec<NamedType> = []
     let schema = schema_of(s, ty, rule, mut found)
@@ -198,7 +207,7 @@ priv fn text_schema(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, ty:
 }
 
 /// The fields of the struct `ty`, which arrive as text.
-priv fn text_fields(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, arg: str, ty: std.meta.Ty, mut out: Vec<std.meta.Expr>) {
+priv fn text_fields(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, arg: str, ty: std.meta.Ty, mut out: Vec<std.meta.Expr>) fails { std.meta.Refused } {
     let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { return }
     let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return }
     let files = has_file(s, ty)
@@ -210,7 +219,8 @@ priv fn text_fields(mut b: std.meta.Builder, s: std.meta.Schema, u: DocUses, arg
         // A form with files is read as browsers send it: they leave out empty lists and boxes that are off.
         let left_out = files && (argument_of(s, f.ty, "std.Vec") is .Some(_) || s.types[f.ty.id] is .Bool)
         let required_e = std.meta.bool_lit(mut b, !left_out && !is_optional(s, f, f.ty))
-        out.push(call(mut b, u.form_input, [ty], [arg_e, name_e, schema, required_e]))
+        let about_e = std.meta.str_lit(mut b, about_field(s, f)?)
+        out.push(call(mut b, u.form_input, [ty], [arg_e, name_e, schema, required_e, about_e]))
     }
 }
 
@@ -301,7 +311,7 @@ priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses
     let inputs: Vec<std.meta.Expr> = []
     for p in op.sig.params {
         if skipped.contains(p.name) { continue }
-        if forms.contains(p.name) || several.contains(p.name) { text_fields(mut b, s, u, p.name, p.ty, mut inputs); continue }
+        if forms.contains(p.name) || several.contains(p.name) { text_fields(mut b, s, u, p.name, p.ty, mut inputs)?; continue }
         let schema = if bodies.contains(p.name) {
             let text = schema_of(s, p.ty, "", mut found)
             std.meta.str_lit(mut b, text)
@@ -319,13 +329,14 @@ priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses
         let key = std.meta.str_lit(mut b, found[at].key)
         let label = std.meta.str_lit(mut b, found[at].name)
         at += 1
+        let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { continue }
+        let about = std.meta.str_lit(mut b, std.meta.def_info(s, def).doc.trim().clone())
         let names = choices_of(s, ty)
         if names != "" {
             let names_e = std.meta.str_lit(mut b, names)
-            types.push(call(mut b, u.enum_type, [ty], [key, label, names_e]))
+            types.push(call(mut b, u.enum_type, [ty], [key, label, about, names_e]))
             continue
         }
-        let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { continue }
         let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { continue }
         let args = arguments(s, ty)
         let known: Vec<std.meta.Expr> = []
@@ -336,7 +347,7 @@ priv fn details_expr(mut b: std.meta.Builder, mut s: std.meta.Schema, u: DocUses
             known.push(input_expr(mut b, u, "", f.name, schema, !is_optional(s, f, field_ty)))
         }
         let all = list(mut b, known)
-        types.push(call(mut b, u.object_type, [ty], [key, label, all]))
+        types.push(call(mut b, u.object_type, [ty], [key, label, about, all]))
     }
 
     let service = std.meta.str_lit(mut b, std.meta.def_info(s, s.target).name)

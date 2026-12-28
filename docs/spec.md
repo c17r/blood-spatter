@@ -434,7 +434,6 @@ Not planned: a Blazor-style UI.
 - **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.26. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
 - **Rules can't be used everywhere yet.** Blood 0.0.26 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
-- **Docs don't describe fields yet.** They show the comments of services and endpoints, not those of the types an endpoint uses. Blood 0.0.26 does pass those on.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **An upload costs a thread as well**, for as long as it takes to arrive, and its connection closes afterwards. Someone whose file is refused while they still send it may see a connection error in place of the answer.
 - **Only `spatter.Api` endpoints and `spatter.Pages` run side by side.** Routes made with `http.Api` or by hand are handled on the thread that looks after connections, so a slow one still holds up everyone.

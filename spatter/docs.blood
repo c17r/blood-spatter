@@ -25,6 +25,31 @@ pub struct spatter.internal.InputDoc { pub arg: str, pub name: str, pub schema: 
 @derive(std.Json)
 pub struct spatter.internal.TypeDoc { pub key: str, pub name: str, pub schema: str }
 
+/// `schema` with `about` as its description, in place of one it ends with. Empty changes nothing.
+priv fn with_about(schema: str, about: str) -> str {
+    if about == "" { return schema.clone() }
+    if schema == "{}" { return "{\"description\":${std.json.encode(about)}}" }
+    // The author says it better than this.
+    let plain = without_about(schema.replace(OWN_RULE, ""))
+    "${plain[0..plain.len() - 1]},\"description\":${std.json.encode(about)}}"
+}
+
+/// `schema` without the description that [[with_about]] added.
+priv fn without_about(schema: str) -> str {
+    let key = ",\"description\":\""
+    let parts = schema.split(key)
+    if parts.len() < 2 { return schema.clone() }
+    let text = parts[parts.len() - 1].clone()
+    // Its text has to be the last thing in it. Otherwise it describes something inside.
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+    if i + 2 != text.len() { return schema.clone() }
+    "${schema[0..schema.len() - text.len() - key.len()]}}"
+}
+
+/// What a schema says about a rule that JSON Schema has no words for.
+priv const OWN_RULE: str = ",\"description\":\"Has a rule of its own.\""
+
 /// What `http`'s own contract doesn't say about an endpoint.
 @derive(std.Json)
 priv struct Details {
@@ -61,8 +86,10 @@ pub fn spatter.internal.input(arg: str, name: str, schema: str, required: bool) 
 }
 
 /// [[spatter.internal.input]] for a field of `T`. Blood only finds the rules of its fields in code
-/// that names `T`.
-pub fn spatter.internal.form_input<T>(arg: str, name: str, schema: str, required: bool) -> spatter.internal.InputDoc { spatter.internal.input(arg, name, schema, required) }
+/// that names `T`. `about` says what the field is for.
+pub fn spatter.internal.form_input<T>(arg: str, name: str, schema: str, required: bool, about: str) -> spatter.internal.InputDoc {
+    spatter.internal.input(arg, name, with_about(schema, about), required)
+}
 
 pub fn spatter.internal.details(
     service: str, service_doc: str, doc: str, signed_in: bool, roles: Vec<str>, policy: bool, per_minute: u64, hidden: bool,
@@ -83,7 +110,7 @@ pub fn spatter.internal.hidden() -> str { spatter.internal.details("", "", "", f
 /// Adds a rule that has no text a derive could read to `schema`: the lengths it accepts, for a
 /// text, and otherwise only that there is one. `B` is the type without the rule.
 pub fn spatter.internal.ruled<B: std.Json>(schema: str, holds: fn(B) -> bool) -> str {
-    let more = ",\"description\":\"Has a rule of its own.\""
+    let more = OWN_RULE.clone()
     if schema.starts_with("{\"type\":\"string\"") {
         if accepted_lengths<B>(holds) is .Some((low, high)) {
             more = if low > 0 { ",\"minLength\":$low" } else { "" }
@@ -91,16 +118,18 @@ pub fn spatter.internal.ruled<B: std.Json>(schema: str, holds: fn(B) -> bool) ->
         }
     }
     // A message written for the field says it better.
-    if schema.contains(",\"description\":") && more.contains(",\"description\":") { return schema.clone() }
+    if schema.contains("\"description\":") && more == OWN_RULE { return schema.clone() }
+    if schema == "{}" { return "{${more[1..more.len()]}}" }
     "${schema[0..schema.len() - 1]}$more}"
 }
 
 /// The status an error is answered with.
 pub fn spatter.internal.status_of<E: http.Status>(e: E) -> u16 { http.status_of<E>(e) }
 
-/// Describes the struct `T`. Its fields go by the names they have in JSON.
-pub fn spatter.internal.object_type<T: std.Json>(key: str, name: str, fields: Vec<spatter.internal.InputDoc>) -> spatter.internal.TypeDoc {
+/// Describes the struct `T`, whose comment is `about`. Its fields go by the names they have in JSON.
+pub fn spatter.internal.object_type<T: std.Json>(key: str, name: str, about: str, fields: Vec<spatter.internal.InputDoc>) -> spatter.internal.TypeDoc {
     let schema = "{}"
+    let more = about.clone()
     if is_record<T>() {
         let properties: Vec<str> = []
         let required: Vec<str> = []
@@ -110,13 +139,12 @@ pub fn spatter.internal.object_type<T: std.Json>(key: str, name: str, fields: Ve
             properties.push("${std.json.encode(found)}:${f.schema}")
             if f.required { required.push(std.json.encode(found)) }
         }
-        schema = "{\"type\":\"object\""
-        if missing { schema.push(",\"description\":\"Has more fields, which this description can't name.\"") }
-        schema.push(",\"properties\":{${std.text.join(properties, ",")}}")
+        if missing { more.push("${if more == "" { "" } else { "\n\n" }}Has more fields, which this description can't name.") }
+        schema = "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}}"
         if required.len() > 0 { schema.push(",\"required\":[${std.text.join(required, ",")}]") }
         schema.push("}")
     }
-    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema }
+    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema: with_about(schema, more) }
 }
 
 priv fn choices_schema(names: str, accepts: |str| -> bool) -> str {
@@ -131,14 +159,14 @@ priv fn choices_schema(names: str, accepts: |str| -> bool) -> str {
 }
 
 /// Describes the enum `E`, whose variants hold nothing, with the names it has in JSON.
-pub fn spatter.internal.enum_type<E: std.Json>(key: str, name: str, names: str) -> spatter.internal.TypeDoc {
+pub fn spatter.internal.enum_type<E: std.Json>(key: str, name: str, about: str, names: str) -> spatter.internal.TypeDoc {
     let schema = choices_schema(names, { n => accepts<E>(std.bytes.of_str(std.json.encode(n))) })
-    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema }
+    spatter.internal.TypeDoc { key: key.clone(), name: name.clone(), schema: with_about(schema, about) }
 }
 
-/// The schema of the enum `E` in a path, query, header or cookie.
-pub fn spatter.internal.choices<E: http.ParamValue>(names: str) -> str {
-    choices_schema(names, { n => try { let _ = http.ParamValue.from_param<E>(n)?; true } catch { http.ParamError.InvalidValue { .. } => false, http.ParamError.Overflow { .. } => false, http.ParamError.MalformedEscape { .. } => false } })
+/// The schema of the enum `E`, whose comment is `about`, in a path, query, header or cookie.
+pub fn spatter.internal.choices<E: http.ParamValue>(names: str, about: str) -> str {
+    with_about(choices_schema(names, { n => try { let _ = http.ParamValue.from_param<E>(n)?; true } catch { http.ParamError.InvalidValue { .. } => false, http.ParamError.Overflow { .. } => false, http.ParamError.MalformedEscape { .. } => false } }), about)
 }
 
 priv fn place_of(at: http.ParamIn) -> str {

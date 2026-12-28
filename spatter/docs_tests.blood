@@ -3,20 +3,31 @@ namespace spatter
 
 pub type DocTitle = str where self.len() > 0 && self.len() <= 80
 pub type DocStars = u8 where 1 <= self && self <= 5
+/// What people call you, after an "@".
 pub type DocHandle = str where self.starts_with("@")
 
+/// What comes first.
 @derive(std.Json, http.ParamValue, Copy)
 pub enum DocSort { Newest, MostLiked }
 
+/// Somebody who writes.
 @derive(std.Json)
 pub struct DocAuthor { pub name: str, pub friends: Vec<DocAuthor> }
 
+/// Something to read.
+///
+/// With "pictures" or without.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct DocPost {
     @spatter.validation(message: "Give it a title") pub main_title: DocTitle,
-    pub stars: DocStars,
+    /// How good it is.
+    @spatter.validation(message: "Give it 1 to 5 stars") pub stars: DocStars,
+    /// Who wrote it.
     pub author: DocAuthor,
+    /// How to reach them.
+    /// Not always there.
+    pub contact: Option<str>,
     pub sorted: DocSort,
     pub handle: DocHandle,
     pub note: Option<str>,
@@ -24,11 +35,18 @@ pub struct DocPost {
     pub counts: std.Map<str, u32> = std.Map.new<str, u32>(),
 }
 
+/// Some of many.
 @derive(std.Json)
 pub struct DocPage<T> { pub items: Vec<T>, pub next: Option<u64> }
 
 @derive(http.Query)
-pub struct DocFilter { pub limit: u64 = 10, pub word: Option<str> = .None }
+pub struct DocFilter {
+    /// The most to answer.
+    pub limit: u64 = 10,
+    pub word: Option<str> = .None,
+    /// What comes last.
+    pub last: Option<DocSort> = .None,
+}
 
 @derive(Copy)
 pub struct DocGone {}
@@ -113,11 +131,39 @@ test "fields go by their JSON names and carry their rules" {
     let fields = "$SCHEMAS>DocPost>properties"
     let doc = sample()
     assert at(doc, "$fields>mainTitle") == r#"{"type":"string","description":"Give it a title","minLength":1,"maxLength":80}"#
-    assert at(doc, "$fields>stars") == r#"{"type":"integer","minimum":1,"maximum":5}"#
-    assert at(doc, "$fields>handle") == r#"{"type":"string","description":"Has a rule of its own."}"#
+    assert at(doc, "$fields>stars") == r#"{"type":"integer","minimum":1,"maximum":5,"description":"How good it is."}"#
+    assert at(doc, "$fields>handle") == r#"{"type":"string","description":"What people call you, after an \"@\"."}"#
     assert at(doc, "$fields>note") == r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#
     assert at(doc, "$fields>counts") == r#"{"type":"object","additionalProperties":{"type":"integer","minimum":0}}"#
     assert at(doc, "$SCHEMAS>DocPost>required") == r#"["mainTitle","stars","author","sorted","handle"]"#
+}
+
+test "types and fields are described by their comments" {
+    let doc = sample()
+    assert at(doc, "$SCHEMAS>DocPost>description") == r#""Something to read.\n\nWith \"pictures\" or without.""#
+    assert at(doc, "$SCHEMAS>DocAuthor>description") == "\"Somebody who writes.\""
+    assert at(doc, "$SCHEMAS>DocSort>description") == "\"What comes first.\""
+    assert at(doc, "$SCHEMAS>DocPage_DocPost>description") == "\"Some of many.\""
+    let fields = "$SCHEMAS>DocPost>properties"
+    assert at(doc, "$fields>author>description") == "\"Who wrote it.\""
+    assert at(doc, "$fields>author").contains("schemas/DocAuthor\"")
+    assert at(doc, "$fields>contact>description") == r#""How to reach them.\nNot always there.""#
+    // Without a comment of its own, and nothing of Blood's in its place.
+    assert at(doc, "$fields>note>description") == "" && at(doc, "$fields>tags>description") == ""
+    // Also where they arrive as text. There the comment of a field replaces the one of its type.
+    let inputs = at(doc, "$POSTS>get>parameters")
+    for text in ["The most to answer.", "What comes first.", "What comes last."] { assert inputs.split("\"$text\"").len() == 2 }
+}
+
+test "a description replaces the one before it" {
+    let one = with_about("{\"type\":\"string\"}", "a \"b\" \\")
+    assert at(one, "description") == r#""a \"b\" \\""#
+    assert with_about(one, "c") == r#"{"type":"string","description":"c"}"#
+    assert with_about(one, "") == one
+    // Not the one of something inside.
+    let list = "{\"type\":\"array\",\"items\":$one}"
+    assert at(with_about(list, "c"), "items") == one && at(with_about(list, "c"), "description") == "\"c\""
+    assert with_about("{}", "c") == r#"{"description":"c"}"#
 }
 
 test "types refer to each other, also to themselves and to what a generic one holds" {

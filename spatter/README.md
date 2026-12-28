@@ -202,6 +202,20 @@ Both come from your code. The comment above an endpoint describes it, and its fi
 fn add(todo: NewTodo) -> Todo
 ```
 
+Comments on types and their fields are shown as well, wherever an endpoint uses them:
+
+```blood
+/// Something to do.
+@derive(std.Json)
+pub struct Todo {
+    pub id: u64,
+    /// What to do, in a few words.
+    pub title: str,
+}
+```
+
+A field without a comment shows its `@spatter.validation(message: "..")`, or else the comment on its rule, such as the one above `type Title = ..`. Only `///` comments count, so use `//` for notes to yourself.
+
 To leave an endpoint out, write `@spatter.docs(hidden: true)`. It still answers requests, so this is no protection.
 
 Outside development both addresses answer `404`. `docs.enabled = true` turns them on there too, and then **anyone who can reach the app can read them**. `docs.enabled = false` turns them off everywhere.
@@ -210,7 +224,7 @@ Limits:
 
 - Pages are left out, because the docs are for programs.
 - Only services that derive `spatter.Api` are described in full. One that derives `http.Api` is missing, or shows up without its types when another service mounts it.
-- Comments on types and their fields aren't in the docs yet. A field with `@spatter.validation(message: "..")` shows that message.
+- Comments on the variants of an enum aren't shown, only the one on the enum itself.
 - A rule that isn't a range or a length shows as "Has a rule of its own". Enums whose variants hold something, and fields with a hand-written JSON name (`rename:`), aren't described.
 - The page loads nothing from other sites, and keeps a token you enter only until you close it. "Try it" can't set cookies, but sends those the browser already has.
 
