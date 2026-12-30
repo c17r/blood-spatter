@@ -22,7 +22,7 @@ priv fn overview() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 test "jobs run, fail, are tried again and removed" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
         Mail.Queue.send("Ada")?
         Mail.Queue.after(days: 2).send("nobody")?
         assert overview()? == "1 waiting 0, 2 waiting 0"
@@ -54,7 +54,7 @@ priv fn order(name: str, works: bool) needs { sql.Db, spatter.Jobs.Store } fails
 }
 
 test "a job in a transaction lives and dies with it" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
         sql.Db.exec_script("CREATE TABLE orders(name TEXT NOT NULL)")?
         order("Ada", true)?
         order("Bo", false) catch { _ => {} }
@@ -64,7 +64,7 @@ test "a job in a transaction lives and dies with it" {
 }
 
 test "a job belongs to one worker until its time is up" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
         let names: Vec<str> = ["spatter.sql.Mail.send"]
         Mail.Queue.send("Ada")?
         Mail.Queue.after(minutes: 1).send("Bo")?
@@ -86,7 +86,7 @@ test "a job belongs to one worker until its time is up" {
 }
 
 test "a schedule fires once, for whoever is first" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Jobs, spatter.Base } {
         let name = "spatter.sql.Mail.tidy"
         assert spatter.Jobs.Source.due(name, "0 3 * * *", 100)? == 100
         assert spatter.Jobs.Source.due(name, "0 3 * * *", 200)? == 100
@@ -101,7 +101,7 @@ test "a schedule fires once, for whoever is first" {
 }
 
 test "kept jobs go after their time" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Jobs, Mail.Test, Mail.Jobs, spatter.Base } {
         for name in ["Ada", "nobody"] { Mail.Queue.send(name)? }
         let _ = spatter.Jobs.run_all()?
         spatter.Jobs.Source.prune("spatter.sql.Mail.send", 0, 1)?

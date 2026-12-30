@@ -173,7 +173,7 @@ The files stay next to the program and aren't part of it. The `Dockerfile` of a 
 ```blood
 test "the list shows what there is to do" {
     provide {
-        std.sys.Clock.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
         Todos.Database, Site.Real, Site.Http.App, spatter.PublicFiles, spatter.Defaults
     } {
         let _ = Todos.add(NewTodo { title: Title("Buy <milk>") })?

@@ -1,9 +1,10 @@
 /// `spatter`: a batteries-included web framework over `http`, `config` and `log`.
 Package {
     name: "spatter"
-    version: "0.1.2"
+    version: "0.1.3"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "html", source: .Blood }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }

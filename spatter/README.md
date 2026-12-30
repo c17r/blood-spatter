@@ -3,7 +3,7 @@
 A web framework for [Blood](https://blood-lang.org), inspired by ASP.NET.
 
 > [!WARNING]
-> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.26 on macOS and Linux.
+> Spatter is an early pre-alpha, like Blood itself, and will change without backward compatibility. It targets Blood 0.0.28 on macOS and Linux.
 
 ```blood
 @derive(spatter.Api)
@@ -85,7 +85,7 @@ A body that breaks a rule is answered with `422` and every invalid field at once
 
 Limits:
 
-- Blood 0.0.26 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
+- Blood 0.0.28 can't read a type with a rule inside `Option<..>` or `Vec<..>`. Use a plain type there and check it in the handler.
 - [Forms on a page](../docs/forms.md) say the same next to each field. For path and query parameters, and for `@http.form` in an API, Blood stops at the first invalid one.
 - In a type that contains itself, the inner ones are reported as a whole.
 

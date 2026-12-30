@@ -2,7 +2,7 @@
 namespace spatter.sql
 
 test "sessions are kept in the database until nobody uses them" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, SessionStore } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SessionStore } {
         let tea = spatter.Session.Entry { key: "item", json: "\"tea\"" }
         let two = spatter.Session.Entry { key: "count", json: "2" }
         spatter.Session.Store.put("a", tea, 60)?
@@ -64,7 +64,7 @@ priv fn home_as(cookies: str) -> u16 needs { http.App } { http.call(.Get, "/", c
 
 test "sign-ins are listed, and ended everywhere" {
     provide {
-        std.sys.Clock.Live, sql.sqlite.Memory, spatter.sql.Sessions, spatter.sql.SignIns, Desk.Real, Desk.Http.App,
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, spatter.sql.Sessions, spatter.sql.SignIns, Desk.Real, Desk.Http.App,
         spatter.Auth.Cookie, spatter.Defaults
     } {
         spatter.AppState.configure(spatter.AppOptions { secret: "0123456789abcdef0123456789abcdef" })

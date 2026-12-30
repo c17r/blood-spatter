@@ -149,7 +149,7 @@ priv fn make_token(secret: str, name: str, roles: Vec<str>, now: i64, seconds: u
     let claims = TokenClaims { sub: name.clone(), roles: roles.clone(), iat: now, exp: now + seconds.to_i64(), aud: TOKEN_AUDIENCE }
     try {
         let key = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
-        jwt.sign_typed<TokenClaims>(jwt.Header.new(.HS256), claims, key)?
+        provide { crypto.Unaudited } { jwt.sign_typed<TokenClaims>(jwt.Header.new(.HS256), claims, key)? }
     } catch { _ => "" }
 }
 
@@ -157,9 +157,8 @@ priv fn read_token(secret: str, token: str, now: i64) -> Option<Caller> {
     if secret == "" { return .None }
     try {
         let key = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
-        let claims = jwt.verify_typed<TokenClaims>(token, key, jwt.Validation {
-            allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now, audience: .Some(TOKEN_AUDIENCE),
-        })?.payload
+        let rules = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now, audience: .Some(TOKEN_AUDIENCE) }
+        let claims = provide { crypto.Unaudited } { jwt.verify_typed<TokenClaims>(token, key, rules)?.payload }
         if claims.sub == "" { .None } else { .Some(Caller { name: claims.sub.clone(), roles: claims.roles.clone() }) }
     } catch { _ => .None }
 }

@@ -297,7 +297,7 @@ let _ = spatter.Auth.sign_out_everywhere("ada")?      // after a new password, f
 ```blood
 test "a todo needs a title, and shows up once added" {
     provide {
-        std.sys.Clock.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.MemoryWith(migrations: migrations()),
         Todos.Database, Editor.Real, Site.Real, Site.Http.App, spatter.PublicFiles, spatter.Defaults
     } {
         let empty = http.call(.Post, "/edit", "", "title=")

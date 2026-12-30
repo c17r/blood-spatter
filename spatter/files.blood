@@ -129,7 +129,7 @@ pub layer ServeFiles: http.App needs { http.App, AppState, Assets, std.sys.Fs } 
         let asked = asked_version(req)
         let keep = asked != "" && asked == Assets.version(path)
         let reply = http.open_static_file(std.path.OsPath.from_str(folder), path[1..path.len()].clone(), req, http.FileOptions {
-            index: .None, symlinks: .WithinRoot, redirect_trailing_slash: false,
+            index: .None, symlinks: .WithinRoot, redirect_trailing_slash: false, dotfiles: .WellKnown,
             cache_control: .Some(if keep { "public, max-age=31536000, immutable" } else { "no-cache" }),
         })
         match move reply {

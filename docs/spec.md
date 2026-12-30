@@ -431,8 +431,8 @@ Not planned: a Blazor-style UI.
 - **Security code is unaudited.** Blood says not to use its crypto and TLS in production. Spatter's sign-in depends on that crypto, even behind a proxy, so its docs must repeat the warning.
 - **A crash takes down the server.** A bug such as an out-of-range index exits the whole process instead of returning a `500`. The [production guide](production.md) shows how to run it under something that restarts it.
 - **HTTPS** goes through a proxy such as Caddy or nginx in production. Built-in HTTPS is experimental.
-- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.26. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
-- **Rules can't be used everywhere yet.** Blood 0.0.26 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
+- **Upgrades will break things.** Each Spatter release targets one Blood release, now 0.0.28. Blood 0.0.23 renamed `Todos.App` to `Todos.Http.App`, for example, and Blood refuses projects made for an older release.
+- **Rules can't be used everywhere yet.** Blood 0.0.28 can't read a type with a rule, such as `Title`, inside `Option<..>` or `Vec<..>` in a JSON body.
 - **External sign-in may need work.** Many providers sign tokens with RSA, which Blood's `jwt` doesn't include.
 - **Waiting costs a thread.** Several requests are handled at a time, 4 for each processor unless set otherwise. When that many handlers are busy, further requests wait.
 - **An upload costs a thread as well**, for as long as it takes to arrive, and its connection closes afterwards. Someone whose file is refused while they still send it may see a connection error in place of the answer.
@@ -457,6 +457,8 @@ Not planned: a Blazor-style UI.
 12. **Templates are compiled**, not read when the app starts, so that a mistake in one stops the build. They use the syntax Blood has for HTML instead of one of their own. The price is a generated file, `views.blood`, that belongs in git.
 
 ## What has been checked
+
+On Blood 0.0.28, on Linux (Ubuntu, x86-64) only: all tests of the framework, the command, the example and the three starters, a site with public files and response caching on a running server, and the starter API moved to PostgreSQL 18 with the guide to databases.
 
 On Blood 0.0.26, on Linux (Ubuntu, x86-64) only: all tests of the framework, the command, the example and the three starters, apps made by `spatter new` with `--auth` and without, `spatter dev` through a change, a mistake, a fix and Ctrl-C, and on running servers a site with accounts, public files and response caching.
 

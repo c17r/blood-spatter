@@ -90,13 +90,15 @@ SQLite is enough for one server. If you run several, or other programs use the d
 
    ```blood
    Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+   Dep { name: "crypto", source: .Blood }
+   Dep { name: "tls", source: .Blood, caps: [.Fs] }
    ```
 
    ```blood
-   Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+   Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
    ```
 
-   Then run `blood pkg lock`.
+   Remove the grant for `via: ["http", "tls"]`, because `tls` is now a dependency of your own. Then run `blood pkg lock`.
 
 2. In `main.blood`, replace the setting and open a pool of connections:
 
@@ -110,14 +112,18 @@ SQLite is enough for one server. If you run several, or other programs use the d
    ```
 
    ```blood
-   let settings = spatter.load<Settings>()?
-   let pool = sql.pg.Pool.open_url(settings.database.expose())?
-   defer pool.close()
-   provide {
-       spatter.Host, sql.pg.Pooled(pool),
-       Todos.Database, Todos.Http.App, spatter.Defaults
-   } { .. }
+   provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+       let settings = spatter.load<Settings>()?
+       let pool = sql.pg.Pool.open_url(settings.database.expose())?
+       defer pool.close()
+       provide {
+           spatter.Host, sql.pg.Pooled(pool),
+           Todos.Database, Todos.Http.App, spatter.Defaults
+       } { .. }
+   }
    ```
+
+   The layers `crypto.Unaudited` and `tls.Unaudited` do the signing in to PostgreSQL and the encryption of the connection.
 
    Remove `path` from `app.toml`. The address contains a password, so put it in `.env` as `DATABASE__URL=..`.
 
@@ -135,7 +141,7 @@ SQLite is enough for one server. If you run several, or other programs use the d
 
    ```blood
    test "a todo can be added" {
-       provide { std.sys.Host } {
+       provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
            let pool = sql.pg.Pool.open_url("postgres://postgres:pw@127.0.0.1:5432/shop_test")?
            defer pool.close()
            provide { sql.pg.Pooled(pool), Todos.Database, Todos.Http.App, spatter.Defaults, http.Call.Loopback } {

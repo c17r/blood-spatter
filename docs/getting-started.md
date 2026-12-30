@@ -7,17 +7,17 @@ This guide takes you from nothing to a tested API with a database. To make a web
 
 ## Install
 
-1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.26. On Linux it also needs Clang 16 or newer.
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.28. On Linux it also needs Clang 16 or newer.
 2. Build the `spatter` command:
 
 ```sh
-git clone --depth 1 --branch v0.1.2 https://github.com/c17r/blood-spatter
+git clone --depth 1 --branch v0.1.3 https://github.com/c17r/blood-spatter
 cd blood-spatter
 blood pkg fetch
 blood build spatter_cli.main -o ~/.blood/bin/spatter
 ```
 
-That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.2`. You can delete the `blood-spatter` folder.
+That puts it next to `blood`, so your shell finds both. `spatter --version` should now say `0.1.3`. You can delete the `blood-spatter` folder.
 
 ## Create an app
 
@@ -122,7 +122,7 @@ Tests run the whole app in memory, each with an empty database of its own. Add o
 ```blood
 test "a priority is from 1 to 5" {
     provide {
-        std.sys.Clock.Live, sql.sqlite.MemoryWith(migrations: migrations()),
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()),
         Todos.Database, Todos.Http.App, spatter.Defaults
     } {
         let good = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"title": "milk", "priority": 1}"#)

@@ -135,7 +135,7 @@ priv fn serve(move server: http.BoundServer, signals: std.sys.SignalWatcher, roo
     let ending = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let count = if jobs.workers > 0 { workers + 1 + jobs.workers } else { workers }
-        // One `fork` for all of them: Blood 0.0.26 can't build several in an app with many layers.
+        // One `fork` for all of them: Blood 0.0.26 couldn't build several in an app with many layers.
         for i in 0..count { tasks.push_linear(fork { take_part(i, workers, files, h, jobs_here) }) }
         // Kept until the workers are done, or the scope would wait for them forever.
         let ending = try {
