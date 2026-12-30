@@ -458,7 +458,7 @@ Not planned: a Blazor-style UI.
 
 ## What has been checked
 
-On Blood 0.0.28, on Linux (Ubuntu, x86-64) only: all tests of the framework, the command, the example and the three starters, a site with public files and response caching on a running server, and the starter API moved to PostgreSQL 18 with the guide to databases.
+On Blood 0.0.28, on Linux (Ubuntu, x86-64) only: all tests of the framework, the command, the example and the three starters, apps made by `spatter new` with `--auth`, `--site` and neither, `spatter dev` through a change, a mistake, a fix and Ctrl-C, the `Dockerfile` with an API with accounts, a site with public files and response caching on a running server, and the starter API moved to PostgreSQL 18 with the guide to databases.
 
 On Blood 0.0.26, on Linux (Ubuntu, x86-64) only: all tests of the framework, the command, the example and the three starters, apps made by `spatter new` with `--auth` and without, `spatter dev` through a change, a mistake, a fix and Ctrl-C, and on running servers a site with accounts, public files and response caching.
 
